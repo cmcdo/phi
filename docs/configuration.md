@@ -50,7 +50,7 @@ keys. An incomplete chord returns to ordinary input after 650 ms.
 
 ## Extensions
 
-`/extensions` lists [extension folders](../extensions/README.md) beside
+`/extensions` lists [extension folders](extensions.md) beside
 the executable and shows which are linked into the running binary. Move with
 `j`/`k` or arrows, Enter for details, Space to toggle, Esc to go back. Or use
 `/extensions info NAME`, `/extensions enable NAME`, `/extensions disable NAME`.

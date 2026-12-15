@@ -12,9 +12,9 @@ the call site.
 | User wants | Start here |
 | --- | --- |
 | Different appearance or a shortcut for existing behavior | [phi.config](configuration.md), [themes](themes.md), `/bind` |
-| A tool the **model** can call | `.tools` in [the extension descriptor](../src/extensions.h); [working example](../extensions/README.md) |
+| A tool the **model** can call | `.tools` in [the extension descriptor](../src/extensions.h); [working example](extensions.md) |
 | Instructions added once to **new** chats | `.instructions` in that same descriptor |
-| A welcome widget | `.widget` on the extension descriptor, selected by `welcome.renderer NAME`. See [theme widgets](../extensions/README.md#theme-widgets). |
+| A welcome widget | `.widget` on the extension descriptor, selected by `welcome.renderer NAME`. See [theme widgets](extensions.md#theme-widgets). |
 | A command the **user** types or automatic recall | Check the current descriptor for a matching callback. If absent, use the map below to find where core would call it. |
 | A change to how Phi itself works for everyone | Edit the owning core module directly. |
 

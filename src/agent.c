@@ -499,7 +499,7 @@ static bool build_instructions(const char *cwd, Buf *out)
                        "You can run commands and read, write and edit files with your tools. Read before you "
                        "edit, and check your work by running it. Be direct and concise in your replies.\n\n"
                        "When changing Phi itself or its extensions, read docs/agent.md in the Phi source tree. "
-                       "See extensions/README.md for an example and src/extensions.h for current callbacks. "
+                       "See docs/extensions.md for an example and src/extensions.h for current callbacks. "
                        "Distinguish what an extension can implement from when core calls it.",
                        cwd, date);
 }

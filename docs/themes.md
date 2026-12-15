@@ -243,7 +243,7 @@ place with the chat below it.
 
 If the named extension isn't linked or has no widget, Phi uses the theme's
 ordinary artwork and caption instead. This lets you disable an extension
-without first switching themes. See [widget hooks](../extensions/README.md#theme-widgets).
+without first switching themes. See [widget hooks](extensions.md#theme-widgets).
 
 With `welcome.keep off`, `collapse` lets the widget animate its own exit
 in place; `dissolve` also stays put for widgets. Neither delays sending

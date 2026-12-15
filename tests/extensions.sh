@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -r Makefile src "$work/"
 mkdir -p "$work/tests" "$work/extensions/place"
-sed -n '/^```c$/,/^```$/ { /^```/!p; }' extensions/README.md > "$work/extensions/place/place.c"
+sed -n '/^```c$/,/^```$/ { /^```/!p; }' docs/extensions.md > "$work/extensions/place/place.c"
 cd "$work"
 export XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config"
 mkdir extensions/note
@@ -63,7 +63,7 @@ int main(int argc, char **argv)
             return 1;
         }
         assert(strstr(chat.instructions_json.data, "docs/agent.md"));
-        assert(strstr(chat.instructions_json.data, "extensions/README.md"));
+        assert(strstr(chat.instructions_json.data, "docs/extensions.md"));
         assert(strstr(chat.instructions_json.data, "src/extensions.h"));
         assert(strstr(chat.instructions_json.data, "Frozen note."));
         assert(tool_run("place", "{}", 2, chat.cwd.data, chat.id, "[]", &out, &attach, nullptr));

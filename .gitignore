@@ -6,8 +6,7 @@
 __pycache__/
 
 # Personal extensions and local theme drafts aren't part of core Phi.
-/extensions/*
-!/extensions/README.md
+/extensions/
 /docs/themes/
 /dusk
 

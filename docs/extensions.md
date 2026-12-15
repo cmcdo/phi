@@ -1,6 +1,7 @@
 # Writing a Phi extension
 
-Phi ships without enabled extensions. Add your own here as trusted C code
+Phi ships without extensions. Create `extensions/` at the repository root
+for your own trusted C code. Extensions are
 compiled into the executable. Git ignores extension folders by default.
 
 ## A working example
@@ -44,7 +45,7 @@ const Extension extension_place = {
 
 [src/extensions.h](../src/extensions.h) declares the callbacks Phi invokes.
 Extensions can also call exposed core functions. For where to add a missing
-callback, see the [agent guide](../docs/agent.md). Choose only what you need:
+callback, see the [agent guide](agent.md). Choose only what you need:
 
 - `.instructions` appends text (including its own separator) once at chat
   creation. Return false to fail creation. Don't depend on a UI being open.
@@ -62,7 +63,7 @@ callback, see the [agent guide](../docs/agent.md). Choose only what you need:
 
 Run `make check` and `/restart`. Use `/extensions` to inspect the linked
 descriptors and toggle folders. `/extensions disable place` adds `disable place`
-to [phi.config](../docs/configuration.md); `/extensions enable place` removes it.
+to [phi.config](configuration.md); `/extensions enable place` removes it.
 Rebuild with `/restart` to apply. Disabled folders need not compile.
 
 Only new chats get new instructions and
@@ -79,7 +80,7 @@ extension. Keep request construction, transport and TLS in core.
 
 Set `.widget` to an `ExtensionWidget` and select it by folder name with
 `welcome.renderer NAME` (`art` is reserved for built-in pictures). See
-[the widget types](../src/extensions.h) and [theme settings](../docs/themes.md#the-welcome).
+[the widget types](../src/extensions.h) and [theme settings](themes.md#the-welcome).
 The welcome picture is the first placement. No terminal writes, event loop
 or model tools are needed.
 
