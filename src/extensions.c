@@ -1,0 +1,286 @@
+#include "extensions.h"
+
+#include "tools.h"
+#include "rc.h"
+#include "../build/extensions.inc"
+
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+unsigned short extensions_local_port(const char *model)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        const Extension *ext = extensions[i];
+        if (ext->local_model && strcmp(model, ext->local_model) == 0) return ext->local_port;
+    }
+    return 0;
+}
+
+static ExtensionEntry *entry_for(ExtensionList *list, const char *name)
+{
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->entries[i].name, name) == 0) {
+            return &list->entries[i];
+        }
+    }
+    if (list->count == sizeof list->entries / sizeof list->entries[0]) {
+        report("too many extensions");
+        return nullptr;
+    }
+    ExtensionEntry *entry = &list->entries[list->count];
+    list->count++;
+    *entry = (ExtensionEntry){0};
+    snprintf(entry->name, sizeof entry->name, "%s", name);
+    return entry;
+}
+
+static int compare_entries(const void *a, const void *b)
+{
+    const ExtensionEntry *left = a;
+    const ExtensionEntry *right = b;
+    return strcmp(left->name, right->name);
+}
+
+// Look beside the original executable, not in the current chat's cwd.
+// Disabled and not-yet-built folders need no descriptor or manifest to show up.
+static bool installed(ExtensionList *list, const char *executable)
+{
+    const char *slash = strrchr(executable, '/');
+    if (slash == nullptr) {
+        return true;
+    }
+    char root[PATH_MAX + 16];
+    snprintf(root, sizeof root, "%.*s/extensions", (int)(slash - executable), executable);
+    DIR *folders = opendir(root);
+    if (folders == nullptr) {
+        return errno == ENOENT;
+    }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *folder = readdir(folders);
+        if (folder == nullptr) {
+            ok = errno == 0;
+            break;
+        }
+        const char *name = folder->d_name;
+        const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+        if (name[strspn(name, allowed)] || (name[0] >= '0' && name[0] <= '9')) {
+            continue;
+        }
+        char path[sizeof root + 256];
+        snprintf(path, sizeof path, "%s/%s", root, name);
+        DIR *sources = opendir(path);
+        if (sources == nullptr) {
+            ok = errno == ENOTDIR || errno == ENOENT;
+            continue;
+        }
+        while (true) {
+            errno = 0;
+            struct dirent *source = readdir(sources);
+            if (source == nullptr) {
+                ok = errno == 0;
+                break;
+            }
+            const char *suffix = strrchr(source->d_name, '.');
+            if (source->d_name[0] != '.' && suffix != nullptr && strcmp(suffix, ".c") == 0) {
+                ExtensionEntry *entry = entry_for(list, name);
+                ok = entry != nullptr;
+                if (ok) {
+                    entry->installed = true;
+                }
+                break;
+            }
+        }
+        closedir(sources);
+    }
+    closedir(folders);
+    return ok;
+}
+
+const ExtensionWidget *extensions_widget(const char *name, size_t length)
+{
+    for (size_t i = 0; extensions[i] != nullptr; i++) {
+        if (strlen(extension_names[i]) == length && memcmp(name, extension_names[i], length) == 0) {
+            return extensions[i]->widget;
+        }
+    }
+    return nullptr;
+}
+
+bool extensions_list(ExtensionList *list, const char *executable)
+{
+    list->count = 0;
+    for (size_t i = 0; extensions[i] != nullptr; i++) {
+        ExtensionEntry *entry = entry_for(list, extension_names[i]);
+        if (entry == nullptr) {
+            return false;
+        }
+        entry->active = extensions[i];
+    }
+    Buf names;
+    buf_init(&names, rc_limit);
+    bool ok = installed(list, executable) && rc_values("disable", &names);
+    for (size_t at = 0; ok && at < names.length;) {
+        size_t end = buf_line_end(&names, at);
+        names.data[end] = '\0';
+        for (size_t i = 0; i < list->count; i++) {
+            if (strcmp(list->entries[i].name, names.data + at) == 0) {
+                list->entries[i].disabled = true;
+            }
+        }
+        at = end + 1;
+    }
+    buf_free(&names);
+    qsort(list->entries, list->count, sizeof list->entries[0], compare_entries);
+    return ok;
+}
+
+bool extension_disable(ExtensionEntry *entry, bool disabled)
+{
+    const char *value = nullptr;
+    if (disabled) {
+        value = entry->name;
+    }
+    if (!rc_update("disable", entry->name, value)) {
+        return false;
+    }
+    entry->disabled = disabled;
+    return true;
+}
+
+// The same lookup guards against collisions at creation and against calling
+// a newly installed tool in a chat that never advertised it.
+static bool contains(const char *tools, const char *name, bool *found)
+{
+    JsonDoc doc;
+    if (!json_parse(tools, strlen(tools), &doc)) {
+        return false;
+    }
+    *found = false;
+    for (unsigned i = 1; i < doc.count; i = doc.tokens[i].next) {
+        if (json_string_is(&doc, json_get(&doc, (int)i, "name"), name)) {
+            *found = true;
+            break;
+        }
+    }
+    json_free(&doc);
+    return true;
+}
+
+static bool add_tool(Buf *tools, const ExtensionTool *tool)
+{
+    const char *name = tool->name;
+    if (name == nullptr || *name == '\0' || strlen(name) > 64 ||
+        name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")] != '\0' ||
+        tool->description == nullptr || tool->parameters == nullptr || tool->run == nullptr ||
+        strpbrk(tool->parameters, "\r\n") != nullptr) {
+        report("invalid extension tool (check name, description, single-line parameters and run)");
+        return false;
+    }
+    bool duplicate;
+    if (!contains(tools->data, name, &duplicate)) {
+        return false;
+    }
+    if (duplicate) {
+        report("duplicate tool: %s", name);
+        return false;
+    }
+    JsonDoc schema;
+    if (!json_parse(tool->parameters, strlen(tool->parameters), &schema)) {
+        return false;
+    }
+    bool valid = json_string_is(&schema, json_get(&schema, 0, "type"), "object");
+    json_free(&schema);
+    if (!valid) {
+        report("%s needs an object parameter schema", name);
+        return false;
+    }
+    // Replace the closing bracket. Keep the built-in prefix byte for byte.
+    tools->length--;
+    return buf_appendf(tools, ",{\"type\":\"function\",\"name\":\"%s\",\"description\":", name) &&
+           json_append_string(tools, tool->description, strlen(tool->description)) &&
+           buf_appendf(tools, ",\"parameters\":%s}]", tool->parameters);
+}
+
+bool extensions_new_chat(const char *cwd, Buf *instructions, Buf *tools)
+{
+    if (!buf_append_str(tools, tools_definitions_json())) {
+        return false;
+    }
+    for (size_t i = 0; extensions[i] != nullptr; i++) {
+        const Extension *ext = extensions[i];
+        if (ext->tool_count > 0 && ext->tools == nullptr) {
+            report("extension is missing its tool array");
+            return false;
+        }
+        if (ext->instructions != nullptr && !ext->instructions(cwd, instructions)) {
+            return false;
+        }
+        for (size_t j = 0; j < ext->tool_count; j++) {
+            if (!add_tool(tools, &ext->tools[j])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool extensions_run(const char *name, const JsonDoc *arguments, const char *cwd, const char *chat_id,
+                    const char *frozen_tools, Buf *output)
+{
+    for (size_t i = 0; extensions[i] != nullptr; i++) {
+        const Extension *ext = extensions[i];
+        for (size_t j = 0; j < ext->tool_count; j++) {
+            const ExtensionTool *tool = &ext->tools[j];
+            if (strcmp(name, tool->name) != 0) {
+                continue;
+            }
+            bool found;
+            if (!contains(frozen_tools, name, &found)) {
+                return false;
+            }
+            if (!found) {
+                return buf_appendf(output, "error: %s is not available in this chat", name);
+            }
+            return tool->run(arguments, cwd, chat_id, output);
+        }
+    }
+    bool advertised;
+    if (!contains(frozen_tools, name, &advertised)) {
+        return false;
+    }
+    if (advertised) {
+        return buf_appendf(output, "error: this build has no tool named %s; its extension may be disabled or removed", name);
+    }
+    return buf_appendf(output, "error: there is no tool named %s", name);
+}
+
+const Extension *extensions_command_at(size_t index)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        if (extensions[i]->command.name && extensions[i]->command_run && index-- == 0) {
+            return extensions[i];
+        }
+    }
+    return nullptr;
+}
+
+bool extensions_prompt(const Chat *chat, const char *text, Buf *context)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        if (extensions[i]->prompt && !extensions[i]->prompt(chat, text, context)) return false;
+    }
+    return true;
+}
+
+void extensions_response(const Chat *chat, size_t first)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        if (extensions[i]->response) extensions[i]->response(chat, first);
+    }
+}

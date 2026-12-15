@@ -1,16 +1,20 @@
-# Build outputs
-/build/
 /phi
-/phi-host
-
-# Local Python caches
+/build/
+/compile_commands.json
+/.cache/
+/preview.png
 __pycache__/
-*.pyc
 
-# Credentials and local environment
-auth.json
-.env
-.env.*
-*.pem
-*.key
-*.jsonl
+# Personal extensions and local theme drafts aren't part of core Phi.
+/extensions/*
+!/extensions/README.md
+/docs/themes/
+/dusk
+
+# Local development files.
+/PLAN.md
+/compile_flags.txt
+/docs/benchmarks.md
+/docs/upgrading.md
+/docs/engineering-review.md
+/docs/extensions-chat.md
