@@ -41,6 +41,10 @@ bool binding_key(const char **text, Key *key)
         key->codepoint = ' ';
         return true;
     }
+    if (n == 5 && strncasecmp(at, "Slash", n) == 0) {
+        key->codepoint = '/';
+        return true;
+    }
     if (n == 2 && strncasecmp(at, "lt", n) == 0) {
         key->codepoint = '<';
         return true;
@@ -51,7 +55,7 @@ bool binding_key(const char **text, Key *key)
         if (key->letter >= 'A' && key->letter <= 'Z') {
             key->letter += 'a' - 'A';
         }
-        return key->letter >= 'a' && key->letter <= 'z';
+        return (key->letter >= 'a' && key->letter <= 'z') || key->letter == '\\';
     }
     for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
         if (strlen(named[i].name) == n && strncasecmp(at, named[i].name, n) == 0) {
@@ -74,7 +78,7 @@ static bool prefix(const Binding *binding, const Key *keys, size_t count)
     return true;
 }
 
-const char *bindings_match(const Bindings *bindings, EditorMode mode, const Key *keys, size_t count)
+const char *bindings_match(const Bindings *bindings, unsigned mode, const Key *keys, size_t count)
 {
     const char *match = nullptr;
     for (size_t i = 0; i < bindings->count; i++) {
@@ -86,7 +90,7 @@ const char *bindings_match(const Bindings *bindings, EditorMode mode, const Key 
             return "";
         }
         match = entry->line + entry->action;
-        if (entry->modes != ~0u) {
+        if (entry->modes != bind_chat_mask) {
             break;
         }
     }
@@ -97,6 +101,7 @@ static const struct {
     const char *name;
     unsigned mask;
 } scopes[] = {
+    {"board ", 1u << bind_board}, {"term ", 1u << bind_term}, {"chat ", bind_chat_mask},
     {"normal ", 1u << MODE_NORMAL}, {"insert ", 1u << MODE_INSERT}, {"replace ", 1u << MODE_REPLACE},
     {"visual ", (1u << MODE_VISUAL) | (1u << MODE_VISUAL_LINE) | (1u << MODE_VISUAL_BLOCK)},
 };
@@ -107,7 +112,7 @@ static bool parse(Binding *entry, const char *line)
         return false;
     }
     strcpy(entry->line, line);
-    entry->modes = ~0u;
+    entry->modes = bind_chat_mask;
     const char *at = line;
     for (size_t i = 0; i < sizeof scopes / sizeof scopes[0]; i++) {
         size_t n = strlen(scopes[i].name);

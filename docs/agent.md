@@ -31,7 +31,7 @@ These are places to **inspect**, not a list of registered callbacks.
 | When | Where to look |
 | --- | --- |
 | Chat creation | `agent_new_chat` → `extensions_new_chat`. Not run on resume. |
-| Once per submitted prompt | `agent_run` in [agent.c](../src/agent.c) calls `.prompt` after saving the new user message. `steer` does the same for a steering message. |
+| Once per submitted prompt | `agent_run` in [agent.c](../src/agent.c) calls `.prompt` after adding the new user message to the worker’s context. A retractable submission is staged until publication, so this hook can run even if the user takes the prompt back. `steer` does the same for a steering message. |
 | After a normal model response | `agent_run` calls `.response` with the new item range before tools run. Not called for compaction. |
 | Each model request | The loop around `codex_turn`; see [codex.c](../src/codex.c) for request writing and streaming. Check `agent_compact` separately. |
 | A model tool executes | `run_calls` → `tool_run` → `extensions_run` for extension tools. Built-ins dispatch before that last step. |
@@ -39,7 +39,8 @@ These are places to **inspect**, not a list of registered callbacks.
 | Slash command | `.command` and `.command_run`; `run_command` in [ui.c](../src/ui.c) dispatches, and `command_at` in [complete.c](../src/complete.c) exposes it to completion, help and binding validation. |
 | Input, drawing, animation | `dispatch_key`, `draw`, `wait_ms` in `src/ui.c`. Headless runs have no UI. |
 | Prompt wrapping, cursor or completion menu | `src/composer.c` draws from the editor and theme. Clipboard transfers live in `src/clipboard.c`. |
-| Chat board | `src/board.c` owns ordering, refresh timing and drawing; `board_key` in `src/ui.c` handles navigation. |
+| Chat board | `src/board.c` owns ordering, search, folds, rename and drawing. `board_key` in `src/ui.c` switches chats. |
+| Local shell | `src/shell.c` adapts the optional Soot core to Phi's screen and poll loop. |
 
 For example, a `memory_lookup` tool lets the model **choose** to look up
 notes. It doesn't run automatically. For recall once per prompt, look outside
@@ -72,7 +73,8 @@ after every tool call. A `/memory` command is a third, UI-side concern.
 - `/extensions` distinguishes linked code from changes pending a rebuild.
   In a source checkout `/restart` rebuilds, checks and replaces the foreground
   process, reopening the chat. Already-running runners keep their old code.
-- New instructions or tool schemas require a **new chat**. Resuming or
+- New instructions or ordinary tools require a **new chat**. Use `.tools_active`
+  for tools explicitly scoped to a prompt, including on resume. Resuming or
   branching keeps the saved header. Never rewrite prior items or frozen
   instructions/tools to make a port appear to work. Preserve the exact
   request prefix and keep transport and TLS policy in core.

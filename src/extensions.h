@@ -46,15 +46,22 @@ typedef struct {
     // Only loopback Responses servers are supported.
     const char *local_model;
     unsigned short local_port;
+    unsigned int local_context_window; // Tokens for listing and auto-compaction; zero if unknown.
     const ExtensionTool *tools;
     size_t tool_count;
+    // Optional: these tools belong to the prompt instead of the saved header.
+    // Worker, once after prompt callbacks (including steering). True offers
+    // this extension's current schemas; false omits them. Recheck revocable
+    // permissions at execution time. No callback means ordinary frozen tools.
+    bool (*tools_active)(const Chat *chat);
     const char *description; // Optional summary for /extensions.
     const ExtensionWidget *widget; // Selected by folder name in a theme.
     // Optional UI command. Called in the foreground with an open chat.
     // Write a local notice; false styles it as an error.
     Command command;
     bool (*command_run)(const Chat *chat, const char *argument, Buf *notice);
-    // Worker: once per new user message, including steering, after it is saved.
+    // Worker: once per new user message, including steering. The message
+    // is in the live context but may still be retracted before publication.
     // Append context for the next request; never rewrite existing items.
     // False aborts work; handle recoverable errors within the callback.
     bool (*prompt)(const Chat *chat, const char *text, Buf *context);
@@ -81,8 +88,10 @@ typedef struct {
 [[nodiscard]] bool extensions_run(const char *name, const JsonDoc *arguments, const char *cwd,
                                   const char *chat_id, const char *frozen_tools, Buf *output);
 
+// Append enabled local models to an in-memory list, never the server cache.
+void extensions_add_models(ModelList *list);
 unsigned short extensions_local_port(const char *model);
 const ExtensionWidget *extensions_widget(const char *name, size_t length);
 const Extension *extensions_command_at(size_t index);
-[[nodiscard]] bool extensions_prompt(const Chat *chat, const char *text, Buf *context);
+[[nodiscard]] bool extensions_prompt(Chat *chat, const char *text, Buf *context);
 void extensions_response(const Chat *chat, size_t first);

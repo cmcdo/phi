@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <openssl/evp.h>
@@ -42,6 +43,7 @@ static void chat_init(Chat *chat)
     chat->path[0] = '\0';
     chat->images_dir[0] = '\0';
     chat->fd = -1;
+    chat->stage_fd = -1;
     chat->file_bytes = 0;
     chat->created_s = 0;
     buf_init(&chat->cwd, max_cwd_bytes);
@@ -49,6 +51,7 @@ static void chat_init(Chat *chat)
     buf_init(&chat->effort, max_setting_bytes);
     buf_init(&chat->instructions_json, max_instructions_bytes);
     buf_init(&chat->tools_json, max_tools_bytes);
+    buf_init(&chat->prompt_tools_json, max_tools_bytes);
     buf_init(&chat->items, max_items_bytes);
     chat->history = nullptr;
     chat->history_count = 0;
@@ -75,6 +78,7 @@ void chat_close(Chat *chat)
     buf_free(&chat->effort);
     buf_free(&chat->instructions_json);
     buf_free(&chat->tools_json);
+    buf_free(&chat->prompt_tools_json);
     buf_free(&chat->items);
     for (unsigned i = 0; i < chat->history_count; i++) {
         free(chat->history[i].data);
@@ -189,22 +193,63 @@ static bool make_id(char *out, size_t out_size)
     return true;
 }
 
-// Writes one whole line with a single write() on an O_APPEND descriptor.
-static bool append_line(Chat *chat, const Buf *line)
+static bool write_whole(int fd, const char *data, size_t length, const char *path)
 {
     size_t done = 0;
-    while (done < line->length) {
-        ssize_t written = write(chat->fd, line->data + done, line->length - done);
+    while (done < length) {
+        ssize_t written = write(fd, data + done, length - done);
         if (written < 0 && errno == EINTR) {
             continue;
         }
         if (written <= 0) {
-            report("write %s: %s", chat->path, strerror(errno));
+            report("write %s: %s", path, strerror(errno));
             return false;
         }
         done += (size_t)written;
     }
+    return true;
+}
+
+// Writes one whole line with a single write() on an O_APPEND descriptor.
+static bool append_line(Chat *chat, const Buf *line)
+{
+    int fd = chat->fd;
+    if (chat->stage_fd >= 0) {
+        fd = chat->stage_fd;
+    }
+    if (!write_whole(fd, line->data, line->length, chat->path)) {
+        return false;
+    }
     chat->file_bytes += line->length;
+    return true;
+}
+
+bool chat_publish_stage(Chat *chat)
+{
+    struct stat info;
+    if (fstat(chat->stage_fd, &info) != 0) {
+        report("stat staged prompt: %s", strerror(errno));
+        return false;
+    }
+    if (info.st_size > 0) {
+        size_t length = (size_t)info.st_size;
+        const char *data = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, chat->stage_fd, 0);
+        if (data == MAP_FAILED) {
+            report("map staged prompt: %s", strerror(errno));
+            return false;
+        }
+        // A killed worker can leave a torn final line. Never append a run
+        // record to it. Live offsets already include the staged bytes.
+        while (length && data[length - 1] != '\n') {
+            length--;
+        }
+        bool ok = write_whole(chat->fd, data, length, chat->path);
+        munmap((void *)data, (size_t)info.st_size);
+        if (!ok) {
+            return false;
+        }
+    }
+    chat->stage_fd = -1;
     return true;
 }
 
@@ -1250,23 +1295,6 @@ static bool read_run(Chat *chat, const JsonDoc *doc, int run)
     return true;
 }
 
-static bool write_whole(int fd, const char *data, size_t length, const char *path)
-{
-    size_t done = 0;
-    while (done < length) {
-        ssize_t written = write(fd, data + done, length - done);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
-            report("write %s: %s", path, strerror(errno));
-            return false;
-        }
-        done += (size_t)written;
-    }
-    return true;
-}
-
 bool chat_record_run(const char *id, const char *work, long long started_ms, long long ended_ms,
                      RunOutcome outcome, const char *errors, size_t errors_length)
 {
@@ -1828,6 +1856,16 @@ static void summarise_end(int fd, long long size, ChatSummary *summary)
     free(tail);
 }
 
+static bool valid_title(const char *title)
+{
+    for (size_t i = 0; title[i]; i++) {
+        if ((unsigned char)title[i] < 32 || title[i] == 127) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool summarise(const char *directory, const ChatFile *file, ChatSummary *summary)
 {
     memset(summary, 0, sizeof *summary);
@@ -1844,6 +1882,19 @@ static bool summarise(const char *directory, const ChatFile *file, ChatSummary *
         return false;
     }
     bool ok = summarise_start(stream, summary);
+    snprintf(path, sizeof path, "%s/%s.title", directory, file->id);
+    int title_fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (title_fd >= 0) {
+        char name[sizeof summary->title];
+        ssize_t length = read(title_fd, name, sizeof name);
+        close(title_fd);
+        if (length > 0 && (size_t)length < sizeof name) {
+            name[length] = '\0';
+            if (strlen(name) == (size_t)length && valid_title(name)) {
+                memcpy(summary->title, name, (size_t)length + 1);
+            }
+        }
+    }
     struct stat info;
     if (ok && fstat(fileno(stream), &info) == 0) {
         summarise_end(fileno(stream), (long long)info.st_size, summary);
@@ -1963,6 +2014,22 @@ static bool remove_path(const char *path)
     return true;
 }
 
+bool chat_set_title(const char *id, const char *title)
+{
+    char path[4200];
+    if (!chat_side_path(id, ".title", path, sizeof path)) {
+        return false;
+    }
+    if (!*title) {
+        return remove_path(path);
+    }
+    size_t length = strlen(title);
+    if (length >= sizeof ((ChatSummary *)nullptr)->title || !valid_title(title)) {
+        return false;
+    }
+    return write_file_atomic(path, title, length, 0600);
+}
+
 bool chat_set_starred(const char *id, bool starred)
 {
     char path[4200];
@@ -1979,7 +2046,7 @@ bool chat_delete(const char *id)
 {
     // Its jobs first: they would write to the chat's folder.
     bool jobs_gone = jobs_delete(id);
-    const char *suffixes[] = {".jsonl", ".index", ".lock", ".queue", ".queue.lock", ".events", ".events.new", ".seen", ".temp", ".star"};
+    const char *suffixes[] = {".jsonl", ".index", ".lock", ".queue", ".queue.lock", ".events", ".events.new", ".seen", ".temp", ".star", ".title", ".pending"};
     // Room for the images folder and a name in it.
     char path[4500];
     bool ok = jobs_gone;

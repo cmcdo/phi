@@ -2,9 +2,8 @@
 // in an append-only file. Only the live context stays pinned in memory.
 //
 // The context is append-only. Items are stored as the exact JSON bytes that
-// are sent, and the instructions and function definitions are frozen when the
-// chat is created, so every request repeats the previous one byte for byte
-// and then adds to it. That keeps the server's prompt cache valid.
+// are sent. Instructions and ordinary tools are frozen at creation for prefix
+// caching. Prompt-scoped tools are a worker-only overlay, not part of the file.
 //
 // File: ~/.local/state/phi2/chats/<id>.jsonl, one JSON object per line:
 //   {"phi_chat":1,"id":...,"created":...,"cwd":...,"model":...,"effort":...,
@@ -24,7 +23,7 @@
 // chat's lock (see runner.h) writes to an existing chat; others only read.
 // A torn last line (from a crash) is dropped by the next writer.
 //
-// Compaction is the one change to what is sent that is not an addition.
+// Compaction changes which context items are sent.
 // The file keeps every item, so the whole chat can still be shown, but a
 // request sends only the latest summary and the items after it.
 // <id>.index caches offsets before that summary, never the live context.
@@ -109,6 +108,8 @@ typedef struct {
     char path[4096];
     char images_dir[4096];
     int fd;
+    // Borrowed by the worker while a prompt is retractable.
+    int stage_fd;
     // How much of the file has been read or written: whole lines only.
     size_t file_bytes;
     long long created_s;
@@ -118,6 +119,8 @@ typedef struct {
     // Stored already encoded as JSON: a quoted string, and an array.
     Buf instructions_json;
     Buf tools_json;
+    // Worker-only overlay. Never written to the log or inherited by branches.
+    Buf prompt_tools_json;
     // Live JSON and previews, plus an index of all items.
     Buf items;
     HistoryChunk *history;
@@ -137,11 +140,17 @@ typedef struct {
     Buf run_errors;
 } Chat;
 
+// Model requests and tool dispatch must see exactly the same definitions.
+static inline const Buf *chat_tools(const Chat *chat)
+{
+    return chat->prompt_tools_json.length ? &chat->prompt_tools_json : &chat->tools_json;
+}
+
 // What the chat list shows of a chat, read without loading all of it.
 typedef struct ChatSummary {
     char id[32];
     char cwd[512];
-    // The first line of the first message, cut short.
+    // The local display name, or the first line of the first message.
     char title[160];
     long long created_s;
     long long modified_s;
@@ -185,10 +194,15 @@ const char *run_outcome_name(RunOutcome outcome);
 [[nodiscard]] bool chat_list(ChatSummary *out, size_t capacity, size_t *count);
 // The board puts starred chats before the recency cutoff.
 [[nodiscard]] bool chat_board_list(ChatSummary *out, size_t capacity, size_t *count);
+// Empty restores the automatic title; neither operation edits the JSONL.
+[[nodiscard]] bool chat_set_title(const char *id, const char *title);
 [[nodiscard]] bool chat_set_starred(const char *id, bool starred);
 
 // Removes chat id and everything kept beside it.
 [[nodiscard]] bool chat_delete(const char *id);
+
+// Publish a worker's staged lines in order, then resume direct appends.
+[[nodiscard]] bool chat_publish_stage(Chat *chat);
 
 // Appends one item (a JSON object) to the file and to memory. Line breaks
 // in it, which JSON allows only as whitespace, become spaces first.

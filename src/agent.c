@@ -157,7 +157,7 @@ static bool run_calls(Chat *chat, size_t first, Events *events, bool *called)
         ok = tool_describe(name.data, arguments.data, arguments.length, &summary) &&
              send_tool_event(events, EVENT_TOOL_START, &summary, nullptr) &&
              tool_run(name.data, arguments.data, arguments.length, chat->cwd.data, chat->id,
-                      chat->tools_json.data, &output, &attach, &diff);
+                      chat_tools(chat)->data, &output, &attach, &diff);
         ImageRef image;
         bool has_image = false;
         if (ok && attach.length > 0) {
@@ -364,9 +364,14 @@ static long long compaction_limit(const Chat *chat)
         return 0;
     }
     long long limit = 0;
-    bool loaded = models_load(models);
+    if (strncmp(chat->model.data, "local:", 6) == 0) {
+        models->count = 0;
+        extensions_add_models(models);
+    } else if (!models_load(models)) {
+        models->count = 0;
+    }
     const Model *model = models_find(models, chat->model.data);
-    if (loaded && model != nullptr) {
+    if (model != nullptr) {
         limit = model->context_window * compact_percent / 100;
     }
     free(models);

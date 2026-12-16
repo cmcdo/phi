@@ -5,6 +5,7 @@
 #include "agent.h"
 #include "video.h"
 #include "bindings.h"
+#include "board.h"
 #include "extensions.h"
 #include "rc.h"
 #include "complete.h"
@@ -32,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1339,8 +1341,24 @@ static void test_runner_lifetime(void)
     const char *images[] = {fifo};
     Work work = {WORK_PROMPT, "blocked", "m", "low", images, 1};
     char token[32];
-    CHECK(runner_send(id, &work, token, sizeof token));
     RunnerState state;
+    bool offered = false;
+    // Retraction can win either before the claim or while the worker
+    // is preparing attachments. Neither leaves a stopped run or settings.
+    size_t before = chat.file_bytes;
+    CHECK(runner_submit(id, &work, token, sizeof token, &offered) && offered);
+    CHECK(runner_retract(id, token));
+    CHECK(wait_runner(id, false, &state));
+    CHECK(chat_refresh(&chat) && chat.file_bytes == before && chat.run_count == 0);
+    CHECK(runner_submit(id, &work, token, sizeof token, &offered) && offered);
+    CHECK(wait_runner(id, true, &state));
+    CHECK(!runner_retract(id, "other-token"));
+    CHECK(runner_retract(id, token));
+    CHECK(!runner_retract(id, token));
+    CHECK(wait_runner(id, false, &state));
+    CHECK(chat_refresh(&chat) && chat.file_bytes == before && chat.run_count == 0);
+    CHECK(runner_send(id, &work, token, sizeof token));
+    CHECK(!runner_retract(id, token));
     CHECK(wait_runner(id, true, &state));
     CHECK(strcmp(state.token, token) == 0);
     CHECK(!runner_stop(id, "other-token"));
@@ -1464,6 +1482,47 @@ static int read_all(EventsTail *tail, Received *received)
         }
     }
     return restarts;
+}
+
+static bool publish_test_prompt(void *context)
+{
+    return chat_publish_stage(context);
+}
+
+static void test_prompt_publication(void)
+{
+    Chat writer, reader;
+    CHECK(chat_create(&writer, test_directory, "m", "low", "i", "[]", false));
+    CHECK(chat_open(&reader, writer.id));
+    char path[4200];
+    CHECK(chat_side_path(writer.id, ".events", path, sizeof path));
+    Events events;
+    CHECK(events_init_file(&events, path));
+    events.publish = publish_test_prompt;
+    events.publish_context = &writer;
+    int stage = memfd_create("test-prompt", MFD_CLOEXEC);
+    CHECK(stage >= 0);
+    writer.stage_fd = stage;
+    const char prompt[] = "{\"type\":\"message\",\"role\":\"user\",\"content\":\"hello\"}";
+    CHECK(chat_append_item(&writer, prompt, strlen(prompt)));
+    CHECK(writer.count == 1 && chat_refresh(&reader) && reader.count == 0);
+    Event thinking = event_make(EVENT_REASONING);
+    CHECK(events_emit(&events, &thinking));
+    CHECK(chat_refresh(&reader) && reader.count == 0);
+    Event answer = event_make(EVENT_TEXT);
+    answer.text = "Hi";
+    answer.text_length = 2;
+    CHECK(events_emit(&events, &answer));
+    CHECK(events_emit(&events, &answer));
+    CHECK(chat_refresh(&reader) && reader.count == 1 && reader.file_bytes == writer.file_bytes);
+    CHECK(writer.stage_fd == -1 && events.publish == nullptr);
+    CHECK(chat_set_context_tokens(&writer, 42));
+    CHECK(chat_refresh(&reader) && reader.context_tokens == 42);
+    close(stage);
+    events_close(&events);
+    chat_close(&writer);
+    CHECK(chat_delete(reader.id));
+    chat_close(&reader);
 }
 
 static void test_events(void)
@@ -1696,10 +1755,15 @@ static void test_runs_and_list(void)
     // A star beats the board cutoff without changing the chat's age or size.
     ChatSummary prior = {0};
     CHECK(find_summary(chat.id, &prior));
+    CHECK(chat_set_title(chat.id, "Plan φ"));
+    CHECK(!chat_set_title(chat.id, "bad\nname"));
     CHECK(chat_set_starred(chat.id, true));
     CHECK(chat_board_list(list, 1, &count) && count == 1);
     CHECK(list[0].starred && strcmp(list[0].id, chat.id) == 0);
     CHECK(list[0].modified_ns == prior.modified_ns && list[0].file_bytes == prior.file_bytes);
+    CHECK(strcmp(list[0].title, "Plan φ") == 0);
+    CHECK(chat_set_title(chat.id, ""));
+    CHECK(find_summary(chat.id, list) && strcmp(list[0].title, prior.title) == 0);
     CHECK(chat_set_starred(chat.id, false));
     CHECK(chat_board_list(list, 64, &count));
     for (size_t i = 0; i < count; i++) {
@@ -1724,7 +1788,11 @@ static void test_runs_and_list(void)
     char star[4200];
     CHECK(chat_side_path(prior.id, ".star", star, sizeof star));
     CHECK(chat_set_starred(prior.id, true));
+    char title_path[4200];
+    CHECK(chat_side_path(prior.id, ".title", title_path, sizeof title_path));
+    CHECK(chat_set_title(prior.id, "test"));
     CHECK(chat_delete(prior.id) && access(star, F_OK) != 0);
+    CHECK(access(title_path, F_OK) != 0);
 }
 
 static void test_history_index(void)
@@ -2603,6 +2671,15 @@ static void test_keys(void)
     CHECK(log.keys[3].kind == KEY_CONTROL && log.keys[3].letter == 'c');
     CHECK(log.keys[4].kind == KEY_ENTER);
 
+    // Shift-Space is a space even with Num Lock; Ctrl-Space stays distinct.
+    log.count = 0;
+    const char spaces[] = "\x1b[32;2u\x1b[32;130u\x1b[27;2;32~\x1b[32;5u";
+    CHECK(keys_feed(&decoder, spaces, strlen(spaces), log_key, &log));
+    CHECK(log.count == 3);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(log.keys[i].kind == KEY_CHARACTER && log.keys[i].codepoint == ' ');
+    }
+
     // Arrows whole and split; a lone Esc waits, then is flushed.
     log.count = 0;
     const char arrows[] = "\x1b[A\x1b[1;3C\x1b[5~\x1bOB";
@@ -2769,6 +2846,30 @@ static void test_rc(void)
     buf_free(&notice);
 }
 
+static void test_board(void)
+{
+    ChatSummary chats[] = {{.title = "One"}, {.title = "Two"}, {.title = "Three"}};
+    ChatState states[] = {CHAT_WORKING, CHAT_WORKING, CHAT_IDLE};
+    Board board = {.chats = chats, .states = states, .count = 3, .selected = 1};
+    Key fold = {.kind = KEY_CHARACTER, .codepoint = ' '};
+    Key enter = {.kind = KEY_ENTER};
+    Key down = {.kind = KEY_DOWN};
+    Key search = {.kind = KEY_CHARACTER, .codepoint = '/'};
+    Key esc = {.kind = KEY_ESCAPE};
+    CHECK(!board_input(&board, &fold, nullptr) && board.selected == 0 && board.folded[1]);
+    CHECK(!board_input(&board, &down, nullptr) && board.selected == 2);
+    CHECK(!board_input(&board, &search, nullptr) && board.mode == BOARD_SEARCH);
+    Buf query = {.data = "tw", .length = 2};
+    Key paste = {.kind = KEY_PASTE};
+    CHECK(!board_input(&board, &paste, &query) && board.selected == 1);
+    CHECK(!board_input(&board, &paste, &query) && board.selected == board.count);
+    CHECK(!board_input(&board, &enter, nullptr) && board.mode == BOARD_BROWSE);
+    CHECK(!board_input(&board, &enter, nullptr));
+    CHECK(!board_input(&board, &esc, nullptr) && board.selected == 0 && board.folded[1]);
+    CHECK(!board_input(&board, &enter, nullptr) && !board.folded[1]);
+    CHECK(board_input(&board, &enter, nullptr));
+}
+
 static void test_bindings(void)
 {
     Bindings bindings;
@@ -2786,6 +2887,15 @@ static void test_bindings(void)
     Key key = {.kind = KEY_CONTROL, .letter = 'b'};
     CHECK(strcmp(bindings_match(&bindings, MODE_INSERT, &key, 1), "/board") == 0);
     CHECK(strcmp(bindings_match(&bindings, MODE_NORMAL, &key, 1), "ggVG") == 0);
+    CHECK(!bindings_match(&bindings, bind_term, &key, 1));
+    CHECK(!bindings_match(&bindings, bind_board, &key, 1));
+    CHECK(bindings_command(&bindings, "board <C-b> <Esc>", false, &notice));
+    CHECK(bindings_command(&bindings, "term <C-b> /term", false, &notice));
+    CHECK(bindings_load(&bindings));
+    CHECK(strcmp(bindings_match(&bindings, bind_board, &key, 1), "<Esc>") == 0);
+    CHECK(strcmp(bindings_match(&bindings, bind_term, &key, 1), "/term") == 0);
+    CHECK(bindings_command(&bindings, "board <C-b>", true, &notice));
+    CHECK(bindings_command(&bindings, "term <C-b>", true, &notice));
     Key chord[] = {{.kind = KEY_CHARACTER, .codepoint = ' '}, {.kind = KEY_CHARACTER, .codepoint = 'b'}};
     CHECK(bindings_match(&bindings, MODE_INSERT, chord, 1) == nullptr);
     CHECK(strcmp(bindings_match(&bindings, MODE_NORMAL, chord, 1), "") == 0);
@@ -3456,6 +3566,7 @@ int main(int argc, char **argv)
     test_video_context();
     test_theme();
     test_motion();
+    test_prompt_publication();
     test_events();
     test_chat_refresh();
     test_history_index();
@@ -3469,6 +3580,7 @@ int main(int argc, char **argv)
     test_keys();
     test_editor();
     test_rc();
+    test_board();
     test_bindings();
     test_editor_block_and_replace();
     test_editor_visual();

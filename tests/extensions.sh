@@ -23,10 +23,31 @@ static void paint(const WidgetFrame *frame)
 }
 static const WidgetSize sizes[] = {{3, 2}};
 static const ExtensionWidget stamp = {.sizes = sizes, .size_count = 1, .draw = paint};
-const Extension extension_note = {.instructions = note, .widget = &stamp};
+static bool enabled;
+static bool prompt(const Chat *chat, const char *text, Buf *context)
+{
+    (void)chat; (void)context;
+    enabled = *text == '+';
+    return true;
+}
+static bool active(const Chat *chat)
+{
+    return enabled && !chat->temporary;
+}
+static bool read_note(const JsonDoc *args, const char *cwd, const char *id, Buf *out)
+{
+    (void)args; (void)cwd; (void)id;
+    return buf_append_str(out, "prompt tool ran");
+}
+static const ExtensionTool tools[] = {{"read_note", "Read", "{\"type\":\"object\"}", read_note}};
+const Extension extension_note = {.local_model = "demo", .local_port = 8080,
+    .local_context_window = 250112,
+    .instructions = note, .widget = &stamp, .prompt = prompt,
+    .tools = tools, .tool_count = 1, .tools_active = active};
 C
 cat > tests/unit.c <<'C'
 #include "agent.h"
+#include "extensions.h"
 #include "transcript.h"
 #include "tools.h"
 #include <assert.h>
@@ -35,6 +56,17 @@ cat > tests/unit.c <<'C'
 
 int main(int argc, char **argv)
 {
+    static ModelList models = {.count = 1, .items = {{.slug = "cloud"}}};
+    extensions_add_models(&models);
+    extensions_add_models(&models);
+    assert(models.count == (argc == 1 ? 2 : 1));
+    assert(models_find(&models, "cloud"));
+    if (argc == 1) assert(models.items[1].context_window == 250112);
+    static Completion menu;
+    const char query[] = "/model local:";
+    complete(query, strlen(query), strlen(query), &models, "cloud", ".", &menu);
+    assert(menu.count == (argc == 1 ? 1 : 0));
+    if (argc == 1) assert(strcmp(menu.items[0].text, "local:demo") == 0);
     Chat chat;
     Buf out, attach;
     buf_init(&out, 4096);
@@ -70,6 +102,16 @@ int main(int argc, char **argv)
         assert(strstr(out.data, "not available"));
         assert(tool_run("place", "{}", 2, chat.cwd.data, chat.id, chat.tools_json.data, &out, &attach, nullptr));
         assert(strcmp(out.data, chat.cwd.data) == 0);
+        assert(!strstr(chat.tools_json.data, "read_note"));
+        assert(extensions_prompt(&chat, "+", &out));
+        assert(strstr(chat_tools(&chat)->data, "place"));
+        assert(tool_run("read_note", "{}", 2, chat.cwd.data, chat.id, chat_tools(&chat)->data, &out, &attach, nullptr));
+        assert(!strcmp(out.data, "prompt tool ran"));
+        assert(!strstr(chat.tools_json.data, "read_note"));
+        assert(extensions_prompt(&chat, "-", &out));
+        assert(!strcmp(chat_tools(&chat)->data, chat.tools_json.data));
+        assert(tool_run("read_note", "{}", 2, chat.cwd.data, chat.id, chat_tools(&chat)->data, &out, &attach, nullptr));
+        assert(strstr(out.data, "not available"));
         puts(chat.id);
     } else {
         assert(chat_open(&chat, argv[1]));

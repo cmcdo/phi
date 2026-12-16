@@ -5,6 +5,7 @@
 #include "auth.h"
 #include "chat.h"
 #include "events.h"
+#include "extensions.h"
 #include "jobs.h"
 #include "models.h"
 #include "runner.h"
@@ -394,7 +395,9 @@ static bool list_models(void)
         return false;
     }
     bool ok = models_fetch(list) && models_save(list);
-    for (int i = 0; ok && i < list->count; i++) {
+    if (!ok) list->count = 0;
+    extensions_add_models(list);
+    for (int i = 0; i < list->count; i++) {
         const Model *model = &list->items[i];
         printf("%-16s %7lld", model->slug, model->context_window);
         for (int j = 0; j < model->effort_count; j++) {

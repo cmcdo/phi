@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -353,6 +354,14 @@ static bool load_queue(const char *path, Buf *all)
 
 bool runner_send(const char *id, const Work *work, char *token, size_t token_size)
 {
+    return runner_submit(id, work, token, token_size, nullptr);
+}
+
+bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered)
+{
+    if (offered) {
+        *offered = false;
+    }
     if (work->image_count > max_work_images || (work->kind == WORK_STEER && work->image_count != 0)) {
         report("invalid number of prompt images");
         return false;
@@ -377,7 +386,17 @@ bool runner_send(const char *id, const Work *work, char *token, size_t token_siz
     if (ok && !state.working) {
         ok = start_runner(id);
     }
+    char marker[4200];
+    if (ok && offered && !state.working && work->kind == WORK_PROMPT) {
+        ok = chat_side_path(id, ".pending", marker, sizeof marker) &&
+             write_file_atomic(marker, token, strlen(token), 0600);
+        *offered = ok;
+    }
     ok = ok && write_file_atomic(path, all.data, all.length, 0600);
+    if (!ok && offered && *offered) {
+        unlink(marker);
+        *offered = false;
+    }
     buf_free(&all);
     close(fd);
     return ok;
@@ -540,19 +559,95 @@ bool runner_take_steering(const char *id, Buf *out)
     return ok;
 }
 
+// The queue lock serializes the two possible decisions. A token, not a
+// timestamp or PID, identifies the turn even before the worker has forked.
+typedef enum { NOT_PENDING, PENDING, RETRACTED } PromptState;
+
+static PromptState prompt_state(const char *path, const char *token)
+{
+    char value[32];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return NOT_PENDING;
+    }
+    ssize_t n;
+    do {
+        n = read(fd, value, sizeof value);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    size_t len = strlen(token);
+    if (n == (ssize_t)len && !memcmp(value, token, len)) {
+        return PENDING;
+    }
+    if (n == (ssize_t)len + 1 && value[0] == '-' && !memcmp(value + 1, token, len)) {
+        return RETRACTED;
+    }
+    return NOT_PENDING;
+}
+
+bool runner_retract(const char *id, const char *token)
+{
+    char path[4200], cancelled[32];
+    int n = snprintf(cancelled, sizeof cancelled, "-%s", token);
+    if (n < 2 || (size_t)n >= sizeof cancelled || !chat_side_path(id, ".pending", path, sizeof path)) {
+        return false;
+    }
+    int fd = lock_queue(id);
+    if (fd < 0) {
+        return false;
+    }
+    bool won = prompt_state(path, token) == PENDING && write_file_atomic(path, cancelled, n, 0600);
+    if (won) {
+        bool stopped = runner_stop(id, token);
+        (void)stopped; // Before fork, the worker itself checks the decision.
+    }
+    close(fd);
+    return won;
+}
+
+typedef struct {
+    Chat *chat;
+    const char *token;
+} Publication;
+
+// The worker has already built its live context with the final offsets.
+// Only its new lines are staged, never a copy of the existing history.
+static bool publish_prompt(void *context)
+{
+    Publication *p = context;
+    Chat *chat = p->chat;
+    char path[4200];
+    if (!chat_side_path(chat->id, ".pending", path, sizeof path)) {
+        return false;
+    }
+    int fd = lock_queue(chat->id);
+    if (fd < 0) {
+        return false;
+    }
+    bool won = prompt_state(path, p->token) == PENDING && unlink(path) == 0;
+    close(fd);
+    return won && chat_publish_stage(chat);
+}
+
 // Runs in the worker process. Returns the exit status.
-static int do_work(const char *id, const QueuedWork *work)
+static int do_work(const char *id, const QueuedWork *work, int stage_fd)
 {
     Chat chat;
     if (!chat_open(&chat, id)) {
         return 1;
     }
+    chat.stage_fd = stage_fd;
+    Publication publication = {&chat, work->token};
     char events_path[4200];
     Events events;
     bool ok = chat_drop_torn_tail(&chat) && chat_set_settings(&chat, work->model.data, work->effort.data) &&
               chat_side_path(id, ".events", events_path, sizeof events_path) &&
               events_init_file(&events, events_path);
     if (ok) {
+        if (stage_fd >= 0) {
+            events.publish = publish_prompt;
+            events.publish_context = &publication;
+        }
         snprintf(events.token, sizeof events.token, "%s", work->token);
         switch (work->kind) {
         case WORK_PROMPT:
@@ -740,11 +835,11 @@ static void close_calls(const char *id, const char *stopped_token)
     chat_close(&chat);
 }
 
-static void run_work(const char *id, int lock_fd, const QueuedWork *work)
+static void run_work(const char *id, int lock_fd, const QueuedWork *work, int stage_fd)
 {
     // The last work's events stay until the next begins (so a reader can
     // finish them); they must be gone before it is said to have begun.
-    char events_path[4200];
+    char events_path[4200] = "";
     if (chat_side_path(id, ".events", events_path, sizeof events_path) && unlink(events_path) != 0 &&
         errno != ENOENT) {
         report("remove %s: %s", events_path, strerror(errno));
@@ -793,7 +888,12 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work)
         if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0) {
             _exit(3);
         }
-        _exit(do_work(id, work));
+        char marker[4200];
+        if (stage_fd >= 0 && (!chat_side_path(id, ".pending", marker, sizeof marker) ||
+                              prompt_state(marker, work->token) != PENDING)) {
+            _exit(1);
+        }
+        _exit(do_work(id, work, stage_fd));
     }
     if (worker > 0) {
         worker_pid = worker;
@@ -831,6 +931,42 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work)
             }
             bool noted = buf_appendf(&errors, "%sthe work crashed (%s)", separator, strsignal(WTERMSIG(status)));
             (void)noted;
+        }
+    }
+    // A normal stop or request failure still saves the original prompt.
+    // The supervisor owns the same staging file even if the worker died.
+    if (stage_fd >= 0) {
+        char path[4200];
+        if (!chat_side_path(id, ".pending", path, sizeof path)) {
+            terminating = 1;
+            buf_free(&errors);
+            return;
+        }
+        if (prompt_state(path, work->token) == PENDING) {
+            Chat chat;
+            if (!chat_open(&chat, id)) {
+                terminating = 1;
+                buf_free(&errors);
+                return;
+            }
+            chat.stage_fd = stage_fd;
+            Publication publication = {&chat, work->token};
+            bool saved = publish_prompt(&publication);
+            chat_close(&chat);
+            if (!saved && prompt_state(path, work->token) != RETRACTED) {
+                terminating = 1;
+                buf_free(&errors);
+                return;
+            }
+        }
+        if (prompt_state(path, work->token) == RETRACTED) {
+            if (!write_state(lock_fd, getpid(), 0, "")) {
+                terminating = 1;
+            }
+            unlink(path);
+            unlink(events_path);
+            buf_free(&errors);
+            return;
         }
     }
     const char *text = errors.data;
@@ -882,7 +1018,18 @@ int runner_main(const char *id)
         buf_init(&work->effort, 256);
         failed = !claim_work(id, &lock_fd, work);
         if (!failed && lock_fd >= 0) {
-            run_work(id, lock_fd, work);
+            char marker[4200];
+            int stage_fd = -1;
+            if (chat_side_path(id, ".pending", marker, sizeof marker) && prompt_state(marker, work->token) != NOT_PENDING) {
+                stage_fd = memfd_create("phi-prompt", MFD_CLOEXEC);
+                failed = stage_fd < 0;
+            }
+            if (!failed) {
+                run_work(id, lock_fd, work, stage_fd);
+            }
+            if (stage_fd >= 0) {
+                close(stage_fd);
+            }
         }
         buf_free(&work->text);
         buf_free(&work->model);

@@ -70,11 +70,11 @@ static bool write_body(void *context, HttpSink *sink)
     return codex_write_body(body->chat, body->question, sink);
 }
 
-// Function definitions stay frozen. The native tool follows the lifetime
+// Function definitions are fixed per prompt. The native tool follows the lifetime
 // of input_video_reference in the live context, including resumed turns.
 static bool write_tools(const Chat *chat, HttpSink *sink)
 {
-    const Buf *tools = &chat->tools_json;
+    const Buf *tools = chat_tools(chat);
     if (!video_active(chat)) return http_sink_write(sink, tools->data, tools->length);
     size_t end = tools->length;
     while (end && strchr(" \t\r\n", tools->data[end-1])) end--;
@@ -425,7 +425,9 @@ static AttemptResult attempt(Chat *chat, const Credentials *credentials, unsigne
         bool kept = false;
         if (purpose->question == nullptr) {
             long long context_tokens = stream.input_tokens + stream.output_tokens;
-            kept = commit_items(chat, &stream.pending) && chat_set_context_tokens(chat, context_tokens);
+            // Tool-only responses can complete without a single text delta.
+            kept = events_publish(events) && commit_items(chat, &stream.pending) &&
+                   chat_set_context_tokens(chat, context_tokens);
         } else {
             buf_clear(purpose->answer);
             kept = collect_answer(&stream.pending, purpose->answer);

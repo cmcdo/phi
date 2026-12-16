@@ -169,7 +169,12 @@ static DecodeResult decode_csi(const unsigned char *bytes, size_t length, Key *k
     if (bytes[2] == '<') {
         return decode_mouse(bytes, end, final, key);
     }
-    // xterm modifyOtherKeys encodes Shift-Enter as CSI 27;2;13~.
+    // xterm modifyOtherKeys reports Shift-Space and Shift-Enter explicitly.
+    if (final == '~' && end == 9 && memcmp(bytes + 2, "27;2;32", 7) == 0) {
+        *key = simple_key(KEY_CHARACTER);
+        key->codepoint = ' ';
+        return DECODE_KEY;
+    }
     if (final == '~' && end == 9 && memcmp(bytes + 2, "27;2;13", 7) == 0) {
         *key = simple_key(KEY_CONTROL);
         key->letter = 'j';
@@ -200,10 +205,21 @@ static DecodeResult decode_csi(const unsigned char *bytes, size_t length, Key *k
     bool alt = modifier >= 2 && ((modifier - 1) & 2) != 0;
     KeyKind kind = KEY_NONE;
     if (final == 'u' && position == end) {
+        // Kitty may include Caps Lock and Num Lock alongside Shift.
+        if (first == 32 && modifier >= 1 && ((modifier - 1) & ~(64L | 128L)) <= 1) {
+            *key = simple_key(KEY_CHARACTER);
+            key->codepoint = ' ';
+            return DECODE_KEY;
+        }
         // CSI u also replaces legacy Esc and Ctrl-letter bytes.
         if (first == 13 && modifier == 2) {
             *key = simple_key(KEY_CONTROL);
             key->letter = 'j';
+            return DECODE_KEY;
+        }
+        if (first == 92 && ((modifier - 1) & ~(64L | 128L)) == 4) {
+            *key = simple_key(KEY_CONTROL);
+            key->letter = '\\';
             return DECODE_KEY;
         }
         if (modifier == 5 && first >= 'a' && first <= 'z') {
@@ -271,6 +287,11 @@ static DecodeResult decode_plain(const unsigned char *bytes, size_t length, Key 
     }
     if (byte == 0x7f || byte == 0x08) {
         *key = simple_key(KEY_BACKSPACE);
+        return DECODE_KEY;
+    }
+    if (byte == 28) {
+        *key = simple_key(KEY_CONTROL);
+        key->letter = '\\';
         return DECODE_KEY;
     }
     if (byte >= 1 && byte <= 26) {

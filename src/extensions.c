@@ -20,6 +20,19 @@ unsigned short extensions_local_port(const char *model)
     return 0;
 }
 
+void extensions_add_models(ModelList *list)
+{
+    for (size_t i = 0; extensions[i] && list->count < max_models; i++) {
+        const char *name = extensions[i]->local_model;
+        if (!name || !*name || !extensions_local_port(name)) continue;
+        Model model = {0};
+        int n = snprintf(model.slug, sizeof model.slug, "local:%s", name);
+        if (n < 0 || (size_t)n >= sizeof model.slug || models_find(list, model.slug)) continue;
+        model.context_window = extensions[i]->local_context_window;
+        list->items[list->count++] = model;
+    }
+}
+
 static ExtensionEntry *entry_for(ExtensionList *list, const char *name)
 {
     for (size_t i = 0; i < list->count; i++) {
@@ -202,13 +215,45 @@ static bool add_tool(Buf *tools, const ExtensionTool *tool)
     }
     // Replace the closing bracket. Keep the built-in prefix byte for byte.
     tools->length--;
-    return buf_appendf(tools, ",{\"type\":\"function\",\"name\":\"%s\",\"description\":", name) &&
+    return (tools->length == 1 || buf_append_str(tools, ",")) &&
+           buf_appendf(tools, "{\"type\":\"function\",\"name\":\"%s\",\"description\":", name) &&
            json_append_string(tools, tool->description, strlen(tool->description)) &&
            buf_appendf(tools, ",\"parameters\":%s}]", tool->parameters);
 }
 
+// Old headers may already contain some or all of a prompt extension's
+// schemas. Drop those by exact name only, keeping unrelated tools verbatim.
+static bool prompt_tool(const JsonDoc *doc, int name)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        const Extension *ext = extensions[i];
+        if (!ext->tools_active) continue;
+        for (size_t j = 0; j < ext->tool_count; j++) {
+            if (json_string_is(doc, name, ext->tools[j].name)) return true;
+        }
+    }
+    return false;
+}
+
+static bool copy_static_tools(const Buf *saved, Buf *out)
+{
+    JsonDoc doc;
+    if (!json_parse(saved->data, saved->length, &doc)) return false;
+    bool ok = doc.tokens[0].type == JSON_ARRAY && buf_append_str(out, "[");
+    for (unsigned i = 1; ok && i < doc.count; i = doc.tokens[i].next) {
+        if (prompt_tool(&doc, json_get(&doc, (int)i, "name"))) continue;
+        const char *raw;
+        size_t len;
+        ok = json_raw(&doc, (int)i, &raw, &len) &&
+             (out->length == 1 || buf_append_str(out, ",")) && buf_append(out, raw, len);
+    }
+    json_free(&doc);
+    return ok && buf_append_str(out, "]");
+}
+
 bool extensions_new_chat(const char *cwd, Buf *instructions, Buf *tools)
 {
+    bool scoped = false;
     if (!buf_append_str(tools, tools_definitions_json())) {
         return false;
     }
@@ -221,12 +266,22 @@ bool extensions_new_chat(const char *cwd, Buf *instructions, Buf *tools)
         if (ext->instructions != nullptr && !ext->instructions(cwd, instructions)) {
             return false;
         }
+        if (ext->tools_active) scoped = true;
         for (size_t j = 0; j < ext->tool_count; j++) {
-            if (!add_tool(tools, &ext->tools[j])) {
-                return false;
-            }
+            if (!add_tool(tools, &ext->tools[j])) return false;
         }
     }
+    // Validate every tool and reject collisions above, but only freeze the
+    // ordinary definitions. A branch can safely inherit this header.
+    if (!scoped) return true;
+    Buf frozen;
+    buf_init(&frozen, tools->limit_bytes);
+    if (!copy_static_tools(tools, &frozen)) {
+        buf_free(&frozen);
+        return false;
+    }
+    buf_free(tools);
+    *tools = frozen;
     return true;
 }
 
@@ -270,10 +325,21 @@ const Extension *extensions_command_at(size_t index)
     return nullptr;
 }
 
-bool extensions_prompt(const Chat *chat, const char *text, Buf *context)
+bool extensions_prompt(Chat *chat, const char *text, Buf *context)
 {
+    Buf *tools = &chat->prompt_tools_json;
+    buf_clear(tools);
     for (size_t i = 0; extensions[i]; i++) {
         if (extensions[i]->prompt && !extensions[i]->prompt(chat, text, context)) return false;
+    }
+    for (size_t i = 0; extensions[i]; i++) {
+        const Extension *ext = extensions[i];
+        if (!ext->tools_active) continue;
+        if (!tools->length && !copy_static_tools(&chat->tools_json, tools)) return false;
+        if (!ext->tools_active(chat)) continue;
+        for (size_t j = 0; j < ext->tool_count; j++) {
+            if (!add_tool(tools, &ext->tools[j])) return false;
+        }
     }
     return true;
 }

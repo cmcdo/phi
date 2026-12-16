@@ -13,8 +13,8 @@ SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-fram
 LDLIBS = -lssl -lcrypto -lm
 MAKEFLAGS += -j$(shell nproc) --no-print-directory
 
-SOURCES = src/util.c src/json.c src/tls.c src/http.c src/sse.c src/auth.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/codex.c src/agent.c src/term.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/models.c src/complete.c src/runner.c src/board.c src/clipboard.c src/composer.c src/ui.c
-TEST_SOURCES = src/util.c src/json.c src/http.c src/sse.c src/tls.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/auth.c src/models.c src/complete.c src/runner.c src/agent.c src/codex.c
+SOURCES = src/util.c src/json.c src/tls.c src/http.c src/sse.c src/auth.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/codex.c src/agent.c src/term.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/models.c src/complete.c src/runner.c src/board.c src/clipboard.c src/composer.c src/shell.c src/ui.c
+TEST_SOURCES = src/board.c src/util.c src/json.c src/http.c src/sse.c src/tls.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/auth.c src/models.c src/complete.c src/runner.c src/agent.c src/codex.c
 BENCH_SOURCES = src/util.c src/json.c src/tls.c src/http.c src/chat.c src/jobs.c
 
 # Phi's objects, and the tests' (built with the sanitizers), kept apart.
@@ -37,11 +37,23 @@ EXT_NAMES := $(sort $(patsubst extensions/%/,%,$(dir $(EXT_SRC))))
 OBJECTS += $(patsubst %.c,build/obj/%.o,$(EXT_SRC))
 TEST_OBJECTS += $(patsubst %.c,build/test/%.o,$(EXT_SRC))
 
-phi: $(OBJECTS)
+SOOT_DIR ?= $(HOME)/soot
+SOOT_CORE ?= $(wildcard $(SOOT_DIR)/build/libsoot-core.a)
+
+phi: $(OBJECTS) $(SOOT_CORE)
 	@set -e; tmp=build/phi.$$$$; trap 'rm -f "$$tmp"' EXIT; \
-	  $(CC) $(CFLAGS) $(OBJECTS) -o $$tmp $(LDLIBS); mv -f $$tmp $@
+	  $(CC) $(CFLAGS) $(OBJECTS) $(SOOT_CORE) -o $$tmp $(LDLIBS); mv -f $$tmp $@
 
 .PHONY: FORCE
+build/soot.config: FORCE | build/obj
+	@set -e; tmp=$@.$$$$; echo '$(SOOT_DIR) $(SOOT_CORE)' > $$tmp; \
+	  if cmp -s $$tmp $@; then rm $$tmp; else mv $$tmp $@; fi
+
+build/obj/shell.o: build/soot.config
+ifneq ($(SOOT_CORE),)
+build/obj/shell.o: private CFLAGS += -DPHI_SOOT -I$(SOOT_DIR)/src
+endif
+
 build/extensions.inc: FORCE | build/obj
 	@set -e; tmp=$@.$$$$; { \
 	  echo '// $(EXT_SRC)'; \
@@ -107,8 +119,8 @@ build/obj/preview.o: tests/preview.c | build/obj
 	@pkg-config --exists pangocairo || { echo 'make preview needs pkg-config and pangocairo development files' >&2; exit 1; }
 	$(CC) $(CFLAGS) -Isrc $$(pkg-config --cflags pangocairo) -MMD -MP -c $< -o $@
 
-build/preview: $(PREVIEW_OBJECTS)
-	$(CC) $(CFLAGS) $(PREVIEW_OBJECTS) -o $@ $(LDLIBS) $$(pkg-config --libs pangocairo) -Wl,--wrap=monotonic_ms,--wrap=wall_time_s
+build/preview: $(PREVIEW_OBJECTS) $(SOOT_CORE)
+	$(CC) $(CFLAGS) $(PREVIEW_OBJECTS) $(SOOT_CORE) -o $@ $(LDLIBS) $$(pkg-config --libs pangocairo) -Wl,--wrap=monotonic_ms,--wrap=wall_time_s
 
 check-preview: preview
 	sh tests/preview.sh $(EXT_NAMES)

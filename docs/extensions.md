@@ -53,10 +53,24 @@ callback, see the [agent guide](agent.md). Choose only what you need:
   object schema. Validate arguments in `run`. Return true for ordinary tool
   errors with `error: ...` in output, false for internal failures. Runs in the
   worker, not the UI; keep persistent state on disk, not in globals.
+- `.tools_active` makes just this extension's tools prompt-scoped. The worker
+  calls it after all `.prompt` callbacks, including on steering. True offers
+  the current definitions; false hides them. These replace any older definitions
+  with the same names in the request, not the saved header. Requests and tool
+  dispatch share that selection until the next prompt. Check revocable permissions
+  again in `run`; a command may change them during a turn.
 - `.command` and `.command_run` add a slash command for the user.
-- `.prompt` adds context after a user message is saved. `.response` observes
+- `.prompt` adds context once the user message enters the worker’s context.
+  It can run before a prompt is retracted; avoid irreversible side effects.
+  `.response` observes
   newly saved assistant items before tool dispatch. Both run in the worker.
 - `.local_model` and `.local_port` register a loopback Responses server.
+  For example, `.local_model = "loyal", .local_port = 8080` adds `local:loyal`
+  to `/model ` completion and `phi models` after rebuild. No server probe is
+  needed. Local entries are not saved in the cloud model cache. The first
+  linked provider wins; a zero port disables that name.
+  Set `.local_context_window` in tokens to enable automatic compaction;
+  leave it zero if the server limit is unknown.
 - `.widget` draws a [theme widget](#theme-widgets).
 
 ## Building and disabling
@@ -66,8 +80,7 @@ descriptors and toggle folders. `/extensions disable place` adds `disable place`
 to [phi.config](configuration.md); `/extensions enable place` removes it.
 Rebuild with `/restart` to apply. Disabled folders need not compile.
 
-Only new chats get new instructions and
-schemas. Old chats use their original header and the running worker's code;
+Only new chats get new instructions and ordinary tool schemas. Old chats use their original header and the running worker's code;
 keep existing tool names compatible. A removed tool returns a tool error.
 Active runners finish on their existing binary. To remove a feature, delete
 its folder and rebuild, without cleaning or editing core. This doesn't erase

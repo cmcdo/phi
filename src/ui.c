@@ -15,6 +15,7 @@
 #include "motion.h"
 #include "runner.h"
 #include "screen.h"
+#include "shell.h"
 #include "term.h"
 #include "theme.h"
 #include "tools.h"
@@ -34,6 +35,9 @@
 #include <unistd.h>
 
 constexpr int escape_wait_ms = 25;
+constexpr int drag_edge_delay_ms = 160;
+constexpr int drag_row_ms = 55;
+constexpr size_t max_drag_cells = 4 * 1024 * 1024;
 constexpr size_t max_notices = 64;
 constexpr size_t max_notice_bytes = 4096;
 constexpr size_t max_pipe_line_bytes = 128 * 1024 * 1024;
@@ -86,6 +90,7 @@ typedef struct {
     bool temporary;
     int temporary_fd;
     Board board;
+    Shell shell;
     ExtensionView extensions;
     // Changes in the chats folder.
     int watch_fd;
@@ -118,6 +123,16 @@ typedef struct {
     char path[4096];
     Screen screen;
     Editor editor;
+    // Local echo and exact draft for our own first, still retractable request.
+    struct {
+        Buf text;
+        size_t cursor;
+        size_t offset;
+        size_t after_items;
+        char token[32];
+        char images[max_prompt_images][4096];
+        size_t image_count;
+    } submitted;
     Bindings bindings;
     Key chord[max_chord];
     size_t chord_length;
@@ -128,6 +143,7 @@ typedef struct {
     // The server's models, from the cache, and the process fetching a
     // newer list (pid -1 when none): its pipe closes when it is done.
     ModelList models;
+    bool has_server_models;
     pid_t models_pid;
     int models_done_fd;
     // /restart's `make` (pid -1 when none), its output so far, and when it
@@ -165,6 +181,10 @@ typedef struct {
     long long copy_until_ms;
     int select_from;
     int select_to;
+    int drag_direction;
+    long long drag_next_ms;
+    // Rows between the viewport and an offscreen selection anchor, oldest first.
+    Rows drag_rows;
     bool quit;
 
     // Phi's own stderr goes to this pipe while the screen is in use.
@@ -279,6 +299,12 @@ static bool read_lines(Ui *ui, int fd, Buf *pending)
         buf_clear(pending);
     }
     return open;
+}
+
+static void forget_submission(Ui *ui)
+{
+    buf_free(&ui->submitted.text);
+    ui->submitted.token[0] = '\0';
 }
 
 static void refresh_chat(Ui *ui)
@@ -470,6 +496,10 @@ static void watch_runner(Ui *ui)
     if (!turn_running(ui)) {
         ui->turn.stops_sent = 0;
     }
+    if (ui->submitted.token[0] && (ui->chat.count != ui->submitted.after_items || !state.working ||
+                                   find_run(&ui->chat, ui->submitted.token))) {
+        forget_submission(ui);
+    }
     bool changed = ui->chat.count != items || ui->chat.run_count != runs;
     if (changed && !chat_mark_seen(ui->chat.id, (long long)ui->chat.file_bytes)) {
         // Reported; the board will just call it new.
@@ -494,7 +524,7 @@ static bool ensure_chat(Ui *ui)
     return true;
 }
 
-static bool start_turn(Ui *ui, WorkKind kind, const char *text)
+static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor)
 {
     if (!ensure_chat(ui)) {
         return false;
@@ -510,8 +540,24 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text)
     Work work = {kind, text, ui->model, ui->effort, images, image_count};
     bool behind = turn_running(ui);
     char token[32];
-    if (!runner_send(ui->chat.id, &work, token, sizeof token)) {
+    bool offered = false;
+    bool *offer = nullptr;
+    if (from_editor && !behind) {
+        offer = &offered;
+    }
+    if (!runner_submit(ui->chat.id, &work, token, sizeof token, offer)) {
         return false;
+    }
+    if (offered) {
+        forget_submission(ui);
+        ui->submitted.offset = (size_t)(text - ui->editor.text.data);
+        ui->submitted.cursor = ui->editor.cursor;
+        ui->submitted.text = ui->editor.text;
+        buf_init(&ui->editor.text, ui->submitted.text.limit_bytes);
+        ui->submitted.after_items = ui->chat.count;
+        ui->submitted.image_count = image_count;
+        memcpy(ui->submitted.images, ui->images, image_count * sizeof ui->images[0]);
+        snprintf(ui->submitted.token, sizeof ui->submitted.token, "%s", token);
     }
     // A correction consumed in the current turn shares its run record.
     if (kind != WORK_STEER) {
@@ -561,6 +607,7 @@ static void stop_and_wait(const char *id)
 // Lets go of the chat shown. A temporary one is stopped and deleted.
 static void leave_chat(Ui *ui)
 {
+    forget_submission(ui);
     ui->expanded_count = 0;
     ui->image_count = 0;
     if (!ui->has_chat) {
@@ -655,7 +702,8 @@ static void format_done_line(const Ui *ui, const RunRecord *run, char *line, siz
 // ---- Commands -----------------------------------------------------------
 
 static const char help_keys[] =
-    "Enter sends; Shift-Enter or Ctrl-J starts a new line. Esc enters normal mode; there, Esc stops a turn.\n"
+    "Enter sends; Esc before output takes the prompt back. Shift-Enter or Ctrl-J starts a new line.\n"
+    "Esc enters normal mode; there, Esc stops a turn.\n"
     "Ctrl-V in insert mode pastes text or an image path (Wayland, wl-paste).\n"
     "Click a summary or expanded title to toggle that group. Ctrl-O toggles all tools.\n"
     "Enter while working steers the next request. /queue waits. @ completes paths.\n"
@@ -664,9 +712,10 @@ static const char help_keys[] =
     "Normal mode: Ctrl-U / Ctrl-D scroll half a page, Ctrl-E / Ctrl-Y a line; PageUp / PageDown and the mouse wheel too.\n"
     "v and V select (by character, by line); text objects (iw, i\", a( ...) and . work as in Vim.\n"
     "Ctrl-V in normal mode selects a block. I/A insert across rows on Esc. R overwrites; Backspace restores.\n"
-    "Try /bind <C-b> /board or /bind normal <Space>a ggVG. Modes: normal, insert, visual, replace.\n"
+    "Try /bind <C-b> /board or /bind normal <Space>a ggVG. Scopes: chat, normal, insert, visual, replace, board, term.\n"
     "Macros use <Esc> <CR> <C-j> <Tab> <BS> <Space> <lt> and arrow keys. /unbind <C-b> restores the default.\n"
     "Typing / offers the commands: Tab takes one, Up and Down (or Ctrl-N, Ctrl-P) choose.\n"
+    "/board: / search, r rename, Space fold, s star. /term: Ctrl-\\ hides the shell, exit closes it.\n"
     "Quitting leaves work going in the background; /board, phi board or phi --resume ID come back to it.\n";
 
 // The keys, then every command with what it does.
@@ -712,7 +761,7 @@ static bool command_is(const char *text, const char *name)
 // It is still sent: the list may be old, and the server has the last word.
 static void warn_unlisted(Ui *ui)
 {
-    if (ui->models.count == 0) {
+    if (!ui->has_server_models || strncmp(ui->model, "local:", 6) == 0) {
         return;
     }
     char message[512];
@@ -1042,6 +1091,7 @@ static void extensions_key(Ui *ui, const Key *key)
 }
 
 static void open_board(Ui *ui);
+static void close_board(Ui *ui);
 static void restart(Ui *ui);
 
 static void run_command(Ui *ui, char *text)
@@ -1069,7 +1119,7 @@ static void run_command(Ui *ui, char *text)
             // A shortcut must not send images attached to the draft.
             size_t images = ui->image_count;
             ui->image_count = 0;
-            start_turn(ui, WORK_PROMPT, argument);
+            start_turn(ui, WORK_PROMPT, argument, false);
             ui->image_count = images;
         } else {
             add_notice_str(ui, BLOCK_ERROR, "usage: /queue TEXT");
@@ -1093,11 +1143,20 @@ static void run_command(Ui *ui, char *text)
             add_notice_str(ui, BLOCK_NOTICE, "there is nothing to compact yet");
             return;
         }
-        start_turn(ui, WORK_COMPACT, argument);
+        start_turn(ui, WORK_COMPACT, argument, false);
     } else if (command_is(text, "/new")) {
         new_chat(ui);
     } else if (command_is(text, "/extensions")) {
         extensions_command(ui, argument);
+    } else if (command_is(text, "/term")) {
+        const char *cwd = nullptr;
+        if (ui->has_chat) {
+            cwd = ui->chat.cwd.data;
+        }
+        const char *error = shell_toggle(&ui->shell, &ui->screen, cwd);
+        if (error != nullptr) {
+            add_notice_str(ui, BLOCK_ERROR, error);
+        }
     } else if (command_is(text, "/board")) {
         if (ui->temporary) {
             add_notice_str(ui, BLOCK_ERROR, "a temporary chat stays on its own; quitting ends it");
@@ -1163,7 +1222,7 @@ static void submit(Ui *ui)
     } else if (turn_running(ui) && ui->image_count == 0 && ui->turn.stops_sent == 0) {
         kind = WORK_STEER;
     }
-    if (start_turn(ui, kind, prompt)) {
+    if (start_turn(ui, kind, prompt, true)) {
         editor_clear(&ui->editor);
     }
 }
@@ -1194,6 +1253,38 @@ static void update_completion(Ui *ui)
     }
     complete(text, editor->text.length, editor->cursor, &ui->models, ui->model, cwd, &ui->completion);
     ui->completion_selected = 0;
+}
+
+static bool undo_send(Ui *ui, const Key *key)
+{
+    if (!ui->submitted.token[0] || ui->editor.text.length || ui->image_count ||
+        ui->board.open || ui->extensions.open || ui->shell.open) {
+        return false;
+    }
+    if (key->kind != KEY_ESCAPE && !(key->kind == KEY_CONTROL && key->letter == 'c')) {
+        return false;
+    }
+    // Reasoning summaries only count as visible output in themes showing them.
+    if (ui->theme.thinking && ui->stream_reasoning.length) {
+        return false;
+    }
+    if (!runner_retract(ui->chat.id, ui->submitted.token)) {
+        return false;
+    }
+    ui->turn.sent_token[0] = '\0';
+    ui->turn.working = false;
+    clear_live(ui);
+    editor_clear(&ui->editor);
+    buf_free(&ui->editor.text);
+    ui->editor.text = ui->submitted.text;
+    ui->submitted.text = (Buf){};
+    ui->editor.cursor = ui->submitted.cursor;
+    ui->image_count = ui->submitted.image_count;
+    memcpy(ui->images, ui->submitted.images, ui->image_count * sizeof ui->images[0]);
+    forget_submission(ui);
+    ui->hover_only = false;
+    update_completion(ui);
+    return true;
 }
 
 // The word being completed, as typed.
@@ -1272,17 +1363,42 @@ static ToolGroup tool_at_row(const Ui *ui, int row)
 {
     int index = ui->chat_bottom - row;
     if (row < ui->view_top || row >= ui->view_top + ui->view_rows || index < 0 || index >= ui->collected.count ||
-        ui->extensions.open || ui->board.open || menu_open(ui)) {
+        ui->extensions.open || ui->board.open || ui->shell.open || menu_open(ui)) {
         return (ToolGroup){0};
     }
     return ui->tool_rows[index];
 }
 
-// Freeze the rendered transcript while dragging. On release copy those
-// cells, not a newly streamed frame. Trim only the padding at line ends.
+// The anchor moves with the transcript; the other end stays under the mouse.
+static void end_drag(Ui *ui)
+{
+    ui->selecting_rows = false;
+    ui->drag_direction = 0;
+    rows_free(&ui->drag_rows);
+}
+
 static bool dragging_rows(const Ui *ui)
 {
-    return ui->selecting_rows && ui->select_from != ui->select_to;
+    return ui->selecting_rows && (ui->select_from != ui->select_to || ui->drag_direction != 0);
+}
+
+// Offscreen positions can be negative. Rows are stacked in the order
+// they left the screen, so the one next to the viewport is always last.
+static Cell selection_cell(const Ui *ui, int position)
+{
+    int width = ui->screen.columns;
+    int top = ui->view_top * width;
+    int bottom = top + ui->view_rows * width;
+    int row = ui->drag_rows.count - 1;
+    if (position < top) {
+        int distance = top - 1 - position;
+        return rows_at(&ui->drag_rows, row - distance / width)[width - 1 - distance % width];
+    }
+    if (position >= bottom) {
+        int distance = position - bottom;
+        return rows_at(&ui->drag_rows, row - distance / width)[distance % width];
+    }
+    return ui->screen.back[position];
 }
 
 static void selection_bounds(const Ui *ui, int *first, int *last)
@@ -1293,7 +1409,7 @@ static void selection_bounds(const Ui *ui, int *first, int *last)
         *first = ui->select_to;
         *last = ui->select_from;
     }
-    if (*first > 0 && ui->screen.front[*first].width == 0) {
+    if (*first % ui->screen.columns != 0 && selection_cell(ui, *first).width == 0) {
         (*first)--;
     }
 }
@@ -1312,7 +1428,7 @@ static void copy_selection(Ui *ui)
             ok = buf_append_str(text, "\n");
             keep = text->length;
         }
-        Cell cell = ui->screen.front[i];
+        Cell cell = selection_cell(ui, i);
         if (cell.width > 0) {
             char bytes[4];
             size_t n = utf8_encode(cell.codepoint, bytes);
@@ -1331,11 +1447,14 @@ static void copy_selection(Ui *ui)
 
 static bool dispatch_key(Ui *ui, const Key *key)
 {
+    if (undo_send(ui, key)) {
+        return true;
+    }
     if (key->kind == KEY_HOVER) {
         // Motion with no buttons down also ends a drag whose release
         // was lost outside the terminal. Never copy on a guessed release.
         if (ui->selecting_rows) {
-            ui->selecting_rows = false;
+            end_drag(ui);
             ui->hover_only = false;
         }
         ui->hover_row = key->row;
@@ -1343,6 +1462,15 @@ static bool dispatch_key(Ui *ui, const Key *key)
     }
     ui->hover_only = false;
     ui->hover_row = -1;
+    if (ui->shell.open) {
+        if (key->kind == KEY_CONTROL && key->letter == '\\') {
+            ui->shell.open = false;
+        } else if (!shell_key(&ui->shell, key, &ui->keys.paste)) {
+            ui->shell.open = false;
+            add_notice_str(ui, BLOCK_ERROR, "terminal input buffer full");
+        }
+        return true;
+    }
     if (ui->extensions.open) {
         extensions_key(ui, key);
         return true;
@@ -1352,6 +1480,7 @@ static bool dispatch_key(Ui *ui, const Key *key)
     }
     if (key->kind == KEY_CLICK || key->kind == KEY_DRAG || key->kind == KEY_RELEASE) {
         if (key->kind == KEY_CLICK) {
+            end_drag(ui);
             ui->selecting_rows = key->row >= ui->view_top && key->row < ui->view_top + ui->view_rows &&
                                  key->row < ui->screen.rows &&
                                  key->column < ui->screen.columns;
@@ -1368,13 +1497,26 @@ static bool dispatch_key(Ui *ui, const Key *key)
             ui->select_to = (ui->view_top + ui->view_rows) * ui->screen.columns - 1;
         }
         if (key->kind != KEY_RELEASE) {
+            int direction = 0;
+            if (ui->select_from != ui->select_to && !menu_open(ui)) {
+                if (key->row <= ui->view_top) {
+                    direction = 1;
+                } else if (key->row >= ui->view_top + ui->view_rows - 1) {
+                    direction = -1;
+                }
+            }
+            if (direction != ui->drag_direction) {
+                ui->drag_direction = direction;
+                ui->drag_next_ms = monotonic_ms() + drag_edge_delay_ms;
+            }
             return true;
         }
-        ui->selecting_rows = false;
         if (ui->select_from != ui->select_to) {
             copy_selection(ui);
+            end_drag(ui);
             return true;
         }
+        end_drag(ui);
         ui->hover_row = key->row;
         ToolGroup group = tool_at_row(ui, key->row);
         if (group.end == 0) {
@@ -1396,7 +1538,6 @@ static bool dispatch_key(Ui *ui, const Key *key)
         }
         return true;
     }
-    ui->selecting_rows = false;
     if (key->kind == KEY_ESCAPE && ui->editor.mode == MODE_NORMAL && turn_running(ui)) {
         stop_turn(ui);
         return true;
@@ -1529,17 +1670,28 @@ static bool flush_chord(Ui *ui)
 static bool on_key(void *context, const Key *key)
 {
     Ui *ui = context;
+    // A shortcut may switch windows without going through dispatch_key.
+    if (ui->selecting_rows && key->kind != KEY_DRAG && key->kind != KEY_RELEASE && key->kind != KEY_HOVER) {
+        end_drag(ui);
+    }
     // Type binding definitions literally, including the chord being removed.
     const char *draft = ui->editor.text.data;
     bool defining = ui->editor.mode == MODE_INSERT && draft != nullptr &&
                     (command_is(draft, "/bind") || command_is(draft, "/unbind"));
-    if (ui->extensions.open || ui->board.open || key->kind == KEY_HOVER || (defining && !ui->chord_length)) {
+    if (ui->extensions.open || (ui->board.open && ui->board.mode != BOARD_BROWSE) ||
+        key->kind == KEY_HOVER || (defining && !ui->board.open && !ui->shell.open && !ui->chord_length)) {
         return dispatch_key(ui, key);
     }
     ui->hover_only = false;
     ui->chord[ui->chord_length] = *key;
     ui->chord_length++;
-    const char *action = bindings_match(&ui->bindings, ui->editor.mode, ui->chord, ui->chord_length);
+    unsigned scope = ui->editor.mode;
+    if (ui->shell.open) {
+        scope = bind_term;
+    } else if (ui->board.open) {
+        scope = bind_board;
+    }
+    const char *action = bindings_match(&ui->bindings, scope, ui->chord, ui->chord_length);
     if (action == nullptr) {
         // A missed prefix is ordinary input. The new key may start another binding.
         ui->chord_length--;
@@ -1563,6 +1715,15 @@ static bool on_key(void *context, const Key *key)
     char copy[max_binding_bytes];
     snprintf(copy, sizeof copy, "%s", action);
     if (*copy == '/') {
+        if (ui->board.open) {
+            close_board(ui);
+            if (command_is(copy, "/board")) {
+                return true;
+            }
+        }
+        if (!command_is(copy, "/term")) {
+            ui->shell.open = false;
+        }
         run_command(ui, copy);
         update_completion(ui);
         return true;
@@ -2148,6 +2309,12 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
     if (ui->has_chat) {
         count = ui->chat.count;
     }
+    if (ok && ui->submitted.token[0] && count == ui->submitted.after_items) {
+        const Buf *text = &ui->submitted.text;
+        Block prompt = {BLOCK_USER, text->data + ui->submitted.offset, text->length - ui->submitted.offset,
+                        (int)ui->submitted.image_count, STATUS_NONE};
+        ok = collect_block(ui, &prompt, &have_after, &after);
+    }
     ok = ok && collect_after(ui, count, &have_after, &after);
     size_t i = count;
     unsigned focus = 0;
@@ -2541,6 +2708,10 @@ static void draw(Ui *ui)
     } else {
         ui->copy_until_ms = 0;
     }
+    if (ui->shell.open && !shell_draw(&ui->shell, screen, theme)) {
+        shell_close(&ui->shell);
+        add_notice_str(ui, BLOCK_ERROR, "could not resize the shell");
+    }
 }
 
 // ---- The board ----------------------------------------------------------
@@ -2549,11 +2720,17 @@ static void open_board(Ui *ui)
 {
     Board *board = &ui->board;
     board->count = 0;
+    board->mode = BOARD_BROWSE;
+    board->failed = false;
+    board->query[0] = '\0';
     board_read(&ui->board);
     for (size_t i = 0; ui->has_chat && i < board->count; i++) {
         if (strcmp(board->chats[i].id, ui->chat.id) == 0) {
             board->selected = i;
         }
+    }
+    if (board->count) {
+        board_focus(board);
     }
     board->open = true;
     screen_invalidate(&ui->screen);
@@ -2568,35 +2745,16 @@ static void close_board(Ui *ui)
 static bool board_key(Ui *ui, const Key *key)
 {
     Board *board = &ui->board;
-    bool character = key->kind == KEY_CHARACTER;
-    bool down = key->kind == KEY_DOWN || (character && key->codepoint == 'j') ||
-                (key->kind == KEY_CONTROL && key->letter == 'n');
-    bool up = key->kind == KEY_UP || (character && key->codepoint == 'k') ||
-              (key->kind == KEY_CONTROL && key->letter == 'p');
-    bool quit = (character && key->codepoint == 'q') ||
+    bool browsing = board->mode == BOARD_BROWSE;
+    bool quit = (key->kind == KEY_CHARACTER && key->codepoint == 'q') ||
                 (key->kind == KEY_CONTROL && (key->letter == 'c' || key->letter == 'd'));
-    if (quit) {
+    if (browsing && quit) {
         ui->quit = true;
-    } else if (key->kind == KEY_ESCAPE) {
+    } else if (browsing && key->kind == KEY_ESCAPE && !board->query[0]) {
         close_board(ui);
     } else if (key->kind == KEY_CONTROL && key->letter == 'l') {
         screen_invalidate(&ui->screen);
-    } else if (board->count == 0) {
-        return true;
-    } else if (character && key->codepoint == 's') {
-        const ChatSummary *chat = &board->chats[board->selected];
-        if (chat_set_starred(chat->id, !chat->starred)) {
-            board_read(&ui->board);
-        }
-    } else if (down && board->selected + 1 < board->count) {
-        board->selected++;
-    } else if (up && board->selected > 0) {
-        board->selected--;
-    } else if (key->kind == KEY_HOME || (character && key->codepoint == 'g')) {
-        board->selected = 0;
-    } else if (key->kind == KEY_END || (character && key->codepoint == 'G')) {
-        board->selected = board->count - 1;
-    } else if (key->kind == KEY_ENTER) {
+    } else if (board_input(board, key, &ui->keys.paste)) {
         const char *id = board->chats[board->selected].id;
         bool shown = ui->has_chat && strcmp(id, ui->chat.id) == 0;
         if (!shown) {
@@ -2878,16 +3036,71 @@ static void tint_group(Ui *ui, ToolGroup group, bool restore)
     }
 }
 
+// Advance one row even if the pointer is held still at the edge. Keep
+// only selected rows that leave the viewport, and pop them on reversal.
+static void drag_scroll(Ui *ui)
+{
+    int step = ui->drag_direction;
+    if (!step || monotonic_ms() < ui->drag_next_ms) {
+        return;
+    }
+    int width = ui->screen.columns;
+    int top = ui->view_top * width;
+    int bottom = top + ui->view_rows * width;
+    int anchor = ui->select_from + step * width;
+    Rows *saved = &ui->drag_rows;
+    bool push = (step > 0 && anchor >= bottom) || (step < 0 && anchor < top);
+    bool pop = (step > 0 && ui->select_from < top) || (step < 0 && ui->select_from >= bottom);
+    if (push) {
+        if (!saved->count) {
+            rows_clear(saved, width);
+        }
+        if ((size_t)(saved->count + 1) * width > max_drag_cells || !rows_add(saved, (Style){})) {
+            ui->drag_direction = 0;
+            return;
+        }
+        int edge = top;
+        if (step > 0) {
+            edge = bottom - width;
+        }
+        memcpy(rows_at(saved, saved->count - 1), ui->screen.back + edge, (size_t)width * sizeof(Cell));
+    }
+    int before = ui->scroll;
+    scroll_by(ui, step);
+    draw(ui);
+    if (ui->scroll == before) {
+        if (push) {
+            saved->count--;
+        }
+        ui->drag_direction = 0;
+        return;
+    }
+    if (pop) {
+        saved->count--;
+    }
+    ui->select_from = anchor;
+    ui->drag_next_ms = monotonic_ms() + drag_row_ms;
+}
+
 static bool render(Ui *ui)
 {
     int first = 0;
     int last = -1;
     if (dragging_rows(ui)) {
+        drag_scroll(ui);
         selection_bounds(ui, &first, &last);
+        int top = ui->view_top * ui->screen.columns;
+        int bottom = top + ui->view_rows * ui->screen.columns;
+        if (first < top) {
+            first = top;
+        }
+        if (last >= bottom) {
+            last = bottom - 1;
+        }
     } else if (!ui->hover_only) {
         draw(ui);
         bool animating = ui->welcome_drawn && ui->widget_interval_ms > 0 &&
-                         !ui->board.open && !ui->extensions.open;
+                         !ui->board.open && !ui->extensions.open && !ui->shell.open;
         if (animating) {
             screen_refresh_animation(&ui->screen);
         } else if (ui->widget_animating) {
@@ -2922,8 +3135,18 @@ static int wait_ms(Ui *ui)
     }
     long long now_ms = monotonic_ms();
     long long next_ms = -1;
-    if (ui->board.open) {
-        return board_wait_ms(&ui->board, &ui->theme, now_ms);
+    if (ui->shell.open || ui->board.open) {
+        int delay = -1;
+        if (ui->board.open) {
+            delay = board_wait_ms(&ui->board, &ui->theme, now_ms);
+        }
+        if (ui->chord_length && (delay < 0 || ui->chord_deadline < now_ms + delay)) {
+            if (ui->chord_deadline <= now_ms) {
+                return 0;
+            }
+            return (int)(ui->chord_deadline - now_ms);
+        }
+        return delay;
     }
     if (turn_running(ui)) {
         long long elapsed_ms = now_ms - ui->turn.started_ms;
@@ -2959,6 +3182,9 @@ static int wait_ms(Ui *ui)
     }
     if (!dragging_rows(ui) && ui->copy_until_ms > 0 && (next_ms < 0 || ui->copy_until_ms < next_ms)) {
         next_ms = ui->copy_until_ms;
+    }
+    if (ui->drag_direction && (next_ms < 0 || ui->drag_next_ms < next_ms)) {
+        next_ms = ui->drag_next_ms;
     }
     if (ui->chord_length && (next_ms < 0 || ui->chord_deadline < next_ms)) {
         next_ms = ui->chord_deadline;
@@ -3032,7 +3258,9 @@ static void finish_models_refresh(Ui *ui)
             return;
         }
         if (models_load(fresh) && fresh->count > 0) {
+            extensions_add_models(fresh);
             ui->models = *fresh;
+            ui->has_server_models = true;
         }
         free(fresh);
     }
@@ -3126,9 +3354,8 @@ static bool ui_init(Ui *ui, const UiOptions *options)
         return false;
     }
     ui->temporary = options->temporary;
-    // Without a cache, completion offers no models until the fetch is done.
-    bool cached = models_load(&ui->models);
-    (void)cached;
+    ui->has_server_models = models_load(&ui->models) && ui->models.count > 0;
+    extensions_add_models(&ui->models);
     if (!bindings_load(&ui->bindings)) {
         add_notice_str(ui, BLOCK_ERROR, "could not load bindings; check phi.config");
     }
@@ -3200,6 +3427,7 @@ static void ui_free(Ui *ui)
     if (ui->temporary_fd >= 0) {
         close(ui->temporary_fd);
     }
+    shell_close(&ui->shell);
     free(ui->board.chats);
     free(ui->board.states);
     buf_free(&ui->own_errors_in);
@@ -3211,7 +3439,9 @@ static void ui_free(Ui *ui)
     buf_free(&ui->scratch);
     rows_free(&ui->block_rows);
     rows_free(&ui->collected);
+    end_drag(ui);
     screen_free(&ui->screen);
+    forget_submission(ui);
     editor_free(&ui->editor);
     keys_free(&ui->keys);
     theme_free(&ui->theme);
@@ -3221,7 +3451,7 @@ static void ui_free(Ui *ui)
 static bool resize(Ui *ui)
 {
     ui->hover_row = -1;
-    ui->selecting_rows = false;
+    end_drag(ui);
     int rows = 0;
     int columns = 0;
     if (!term_size(&rows, &columns)) {
@@ -3277,12 +3507,17 @@ static bool loop(Ui *ui)
 {
     while (!ui->quit) {
         // The runner writes the chat and its events as it goes; show them.
-        watch_runner(ui);
+        // Keep the transcript stable until the selected cells are copied.
+        if (!dragging_rows(ui)) {
+            watch_runner(ui);
+        }
         long long now_ms = monotonic_ms();
         if (ui->chord_length && now_ms >= ui->chord_deadline && !flush_chord(ui)) {
             return false;
         }
-        if (ui->board.open && ui->board.stale && now_ms - ui->board.read_ms >= board_refresh_ms) {
+        if (ui->board.open && ui->board.mode != BOARD_RENAME &&
+            (now_ms - ui->board.read_ms >= board_age_refresh_ms ||
+             (ui->board.stale && now_ms - ui->board.read_ms >= board_refresh_ms))) {
             board_read(&ui->board);
         }
         bool moved = mascot_step(&ui->mascot, &ui->theme, now_ms);
@@ -3292,13 +3527,14 @@ static bool loop(Ui *ui)
             return false;
         }
         // A negative descriptor (no fetch running, no watch) is skipped.
-        struct pollfd fds[6] = {
+        struct pollfd fds[7] = {
             {STDIN_FILENO, POLLIN, 0},
             {term_resize_fd(), POLLIN, 0},
             {ui->own_errors_fd, POLLIN, 0},
             {ui->models_done_fd, POLLIN, 0},
             {ui->watch_fd, POLLIN, 0},
             {ui->build_fd, POLLIN, 0},
+            shell_poll(&ui->shell),
         };
         int timeout_ms = wait_ms(ui);
         int ready = poll(fds, sizeof fds / sizeof fds[0], timeout_ms);
@@ -3332,6 +3568,13 @@ static bool loop(Ui *ui)
             if (got > 0 && !keys_feed(&ui->keys, bytes, (size_t)got, on_key, ui)) {
                 return false;
             }
+        }
+        if (fds[6].revents && !shell_pump(&ui->shell, fds[6].revents)) {
+            if (ui->shell.open) {
+                ui->chord_length = 0;
+            }
+            shell_close(&ui->shell);
+            screen_invalidate(&ui->screen);
         }
         if ((fds[2].revents & POLLIN) != 0) {
             bool still_open = read_lines(ui, ui->own_errors_fd, &ui->own_errors_in);

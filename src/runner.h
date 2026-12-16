@@ -9,6 +9,7 @@
 //                current piece of work began, or 0 between pieces.
 //                PID is zero during a queue claim or crash recovery.
 //   <id>.queue   work waiting, one JSON object per line
+//   <id>.pending     retractable token, prefixed with - if taken back
 //   <id>.queue.lock   stable lock while the queue is atomically replaced
 //   <id>.events  what the current response is doing (events.h); left
 //                when a piece of work ends, removed as the next begins
@@ -46,6 +47,10 @@ typedef struct {
 // gets the work's token. A steering message absorbed into an active turn
 // shares that turn's run record instead of having a separate one.
 [[nodiscard]] bool runner_send(const char *id, const Work *work, char *token, size_t token_size);
+
+// Like runner_send, but offer retraction only if this starts an idle chat.
+[[nodiscard]] bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered);
+[[nodiscard]] bool runner_retract(const char *id, const char *token);
 
 // Worker only, after a batch of tools. Ordinary follow-ups stay queued.
 [[nodiscard]] bool runner_take_steering(const char *id, Buf *text);

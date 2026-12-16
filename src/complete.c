@@ -24,6 +24,7 @@ const Command commands[] = {
     {"/queue", "TEXT", "send a separate follow-up instead of steering"},
     {"/resume", "", "run pending work left by a lost runner"},
     {"/new", "", "start a new chat (this one goes on if it is working)"},
+    {"/term", "", "open or resume a local shell · Ctrl-\\ hides it"},
     {"/board", "", "the chats: open one, or see what they are doing"},
     {"/extensions", "", "view extensions, or /extensions enable|disable|info NAME"},
     {"/restart", "", "rebuild Phi and start again on it, in this chat"},

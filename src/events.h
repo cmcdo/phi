@@ -55,6 +55,9 @@ typedef enum {
 
 typedef struct {
     EventsMode mode;
+    // Publish the staged prompt before the first visible output or action.
+    bool (*publish)(void *context);
+    void *publish_context;
     char token[24];
     // EVENTS_FILE: the file and its path.
     int fd;
@@ -75,6 +78,8 @@ void events_close(Events *events);
 
 // An event with only kind set; fill in the rest.
 Event event_make(EventKind kind);
+
+[[nodiscard]] bool events_publish(Events *events);
 
 // Prints or sends one event. Fails only if the output cannot be written.
 [[nodiscard]] bool events_emit(Events *events, const Event *event);

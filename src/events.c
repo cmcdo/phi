@@ -25,6 +25,7 @@ constexpr size_t kind_count = sizeof kind_names / sizeof kind_names[0];
 
 void events_init_print(Events *events)
 {
+    events->publish = nullptr;
     events->mode = EVENTS_PRINT;
     events->fd = -1;
     events->last_printed = EVENT_NOTICE;
@@ -53,6 +54,7 @@ static int create_replacement(const char *path)
 
 bool events_init_file(Events *events, const char *path)
 {
+    events->publish = nullptr;
     events->mode = EVENTS_FILE;
     events->token[0] = '\0';
     events->last_printed = EVENT_NOTICE;
@@ -258,8 +260,23 @@ static bool send_event(Events *events, const Event *event)
     return ok;
 }
 
+bool events_publish(Events *events)
+{
+    if (events->publish) {
+        if (!events->publish(events->publish_context)) {
+            return false;
+        }
+        events->publish = nullptr;
+    }
+    return true;
+}
+
 bool events_emit(Events *events, const Event *event)
 {
+    if ((event->kind == EVENT_TEXT || event->kind == EVENT_TOOL_START ||
+         event->kind == EVENT_COMPACTING) && !events_publish(events)) {
+        return false;
+    }
     switch (events->mode) {
     case EVENTS_PRINT:
         return print_event(events, event);
