@@ -23,6 +23,7 @@ typedef enum {
     BLOCK_RESULT,
     BLOCK_TOOL_SUMMARY,
     BLOCK_NOTICE,
+    BLOCK_SPINNER,
     BLOCK_ERROR,
     // The line after a turn: "Baked for 12s".
     BLOCK_DONE,

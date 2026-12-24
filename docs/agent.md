@@ -37,7 +37,7 @@ These are places to **inspect**, not a list of registered callbacks.
 | A model tool executes | `run_calls` → `tool_run` → `extensions_run` for extension tools. Built-ins dispatch before that last step. |
 | A run ends, including cancellation | `run_work` in [runner.c](../src/runner.c). A killed worker cannot run its own cleanup callback. |
 | Slash command | `.command` and `.command_run`; `run_command` in [ui.c](../src/ui.c) dispatches, and `command_at` in [complete.c](../src/complete.c) exposes it to completion, help and binding validation. |
-| Input, drawing, animation | `dispatch_key`, `draw`, `wait_ms` in `src/ui.c`. Headless runs have no UI. |
+| Input, drawing, animation | `dispatch_key` and `wait_ms` in [ui.c](../src/ui.c), event handling in [ui_state.c](../src/ui_state.c), `ui_draw` in [ui_draw.c](../src/ui_draw.c). Headless runs have no UI. |
 | Prompt wrapping, cursor or completion menu | `src/composer.c` draws from the editor and theme. Clipboard transfers live in `src/clipboard.c`. |
 | Chat board | `src/board.c` owns ordering, search, folds, rename and drawing. `board_key` in `src/ui.c` switches chats. |
 | Local shell | `src/shell.c` adapts the optional Soot core to Phi's screen and poll loop. |
@@ -64,6 +64,8 @@ after every tool call. A `/memory` command is a third, UI-side concern.
    demonstrates isolated builds without changing the user's configuration.
 
 ## Verify and explain activation
+
+See the [test map](../tests/README.md) for subsystem coverage and optional checks.
 
 - For visual changes, run `make preview` and [render the real UI](preview.md)
   at two widths. Inspect the PNGs with the read tool before and after changes.

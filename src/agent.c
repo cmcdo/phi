@@ -20,20 +20,6 @@
 constexpr int max_rounds = 500;
 constexpr size_t max_output_bytes = 64 * 1024;
 
-// Adds the user's message: the text, then any media attached to it.
-static bool append_user_message(Chat *chat, const char *text, const Buf *parts)
-{
-    Buf item;
-    buf_init(&item, 64 * 1024 * 1024);
-    bool ok = buf_append_str(&item, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\","
-                                    "\"text\":") &&
-              json_append_string(&item, text, strlen(text)) && buf_append_str(&item, "}");
-    if (parts && parts->length) ok = ok && buf_append(&item, parts->data, parts->length);
-    ok = ok && buf_append_str(&item, "]}") && chat_append_item(chat, item.data, item.length);
-    buf_free(&item);
-    return ok;
-}
-
 // call_id is raw JSON (a quoted string) taken from the model's call. With
 // an image, the output is a list: the text, then the image.
 static bool append_tool_output(Chat *chat, const char *call_id, size_t call_id_length, const Buf *output,
@@ -425,9 +411,9 @@ static bool prompt_extensions(Chat *chat, const char *text)
 
 // Don't let a polite stop interrupt rewriting the locked queue or land
 // between taking the correction and committing it to the chat.
-static bool steer(Chat *chat)
+static bool steer(Chat *chat, const char *token)
 {
-    if (!runner_has_queued(chat->id)) {
+    if (!token && !runner_has_queued(chat->id)) {
         return true;
     }
     sigset_t stop;
@@ -439,8 +425,7 @@ static bool steer(Chat *chat)
     }
     Buf steering;
     buf_init(&steering, 64 * 1024 * 1024);
-    bool ok = runner_take_steering(chat->id, &steering) &&
-              (steering.length == 0 || append_user_message(chat, steering.data, nullptr));
+    bool ok = runner_commit_steering(chat, token, &steering);
     if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0) {
         report("restoring interruption after steering failed: %s", strerror(errno));
         buf_free(&steering);
@@ -451,7 +436,8 @@ static bool steer(Chat *chat)
     return ok;
 }
 
-bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, size_t image_count, Events *events)
+bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, size_t image_count, Events *events,
+               const char *steering_token)
 {
     if (image_count > max_prompt_images) {
         report("at most %zu attachments can go with one prompt", max_prompt_images);
@@ -475,14 +461,18 @@ bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, s
     }
     buf_free(&reason);
     long long limit = compaction_limit(chat);
-    ready = ready && agent_close_calls(chat) && compact_if_full(chat, limit, events) &&
-            append_user_message(chat, prompt, &parts);
+    ready = ready && agent_close_calls(chat) && compact_if_full(chat, limit, events);
+    if (ready && steering_token) {
+        ready = steer(chat, steering_token);
+    } else if (ready) {
+        ready = chat_append_user(chat, prompt, &parts, nullptr) && prompt_extensions(chat, prompt);
+    }
     buf_free(&parts);
-    if (!ready || !prompt_extensions(chat, prompt)) return false;
+    if (!ready) return false;
     for (int round = 0; round < max_rounds; round++) {
         // Only after all calls have results and any compaction has finished:
         // the correction stays verbatim at the tail of the next request.
-        if (round > 0 && (!compact_if_full(chat, limit, events) || !steer(chat))) {
+        if (round > 0 && (!compact_if_full(chat, limit, events) || !steer(chat, nullptr))) {
             return false;
         }
         if (!events_begin_response(events)) {

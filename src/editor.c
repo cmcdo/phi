@@ -1863,16 +1863,36 @@ static void repeat_change(Editor *editor, long count)
     editor->replaying = false;
 }
 
+// A leading zero is a motion, not a count.
+static bool extend_count(Editor *editor, char key)
+{
+    if (key < '0' || key > '9' || (key == '0' && !editor->count)) return false;
+    long count = editor->count * 10 + (key - '0');
+    editor->count = count > max_count ? max_count : count;
+    return true;
+}
+
+// Normal and visual modes consume motion keys even if the motion fails.
+static bool move_cursor(Editor *editor, char key, long count)
+{
+    if (key == ';' || key == ',') {
+        Motion motion = repeat_find(editor, key == ',', count, false);
+        if (motion.valid) editor->cursor = motion.target;
+    } else if (key == 'g' || is_motion_key(key)) {
+        Motion motion = find_motion(editor, key, 0, count, false);
+        if (motion.valid) {
+            editor->cursor = motion.target;
+            clamp_normal(editor);
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
 static void visual_key(Editor *editor, char key)
 {
-    if ((key >= '1' && key <= '9') || (key == '0' && editor->count > 0)) {
-        long count = editor->count * 10 + (key - '0');
-        if (count > max_count) {
-            count = max_count;
-        }
-        editor->count = count;
-        return;
-    }
+    if (extend_count(editor, key)) return;
     long count = editor->count;
     if (count == 0) {
         count = 1;
@@ -1895,27 +1915,12 @@ static void visual_key(Editor *editor, char key)
         return;
     }
     reset_command(editor);
-    if (key == 'g' || is_motion_key(key)) {
-        Motion motion = find_motion(editor, key, 0, count, false);
-        if (motion.valid) {
-            editor->cursor = motion.target;
-            clamp_normal(editor);
-        }
-        return;
-    }
+    if (move_cursor(editor, key, count)) return;
     if (editor->mode == MODE_VISUAL_BLOCK && key != '\0' && strchr("dxycsIAuU~pP", key) != nullptr) {
         block_edit(editor, editor_block(editor), key, 0, count);
         return;
     }
     switch (key) {
-    case ';':
-    case ',': {
-        Motion motion = repeat_find(editor, key == ',', count, false);
-        if (motion.valid) {
-            editor->cursor = motion.target;
-        }
-        return;
-    }
     case 'v':
     case 'V': {
         EditorMode mode = MODE_VISUAL;
@@ -1984,15 +1989,7 @@ static void visual_key(Editor *editor, char key)
 
 static void normal_key(Editor *editor, char key)
 {
-    // Counts: 1-9 start one, 0 continues it (a lone 0 is a motion).
-    if ((key >= '1' && key <= '9') || (key == '0' && editor->count > 0)) {
-        long count = editor->count * 10 + (key - '0');
-        if (count > max_count) {
-            count = max_count;
-        }
-        editor->count = count;
-        return;
-    }
+    if (extend_count(editor, key)) return;
     long given_count = editor->count;
     long count = editor->count;
     if (count == 0) {
@@ -2070,23 +2067,8 @@ static void normal_key(Editor *editor, char key)
         return;
     }
     reset_command(editor);
-    if (key == 'g' || is_motion_key(key)) {
-        Motion motion = find_motion(editor, key, 0, count, false);
-        if (motion.valid) {
-            editor->cursor = motion.target;
-            clamp_normal(editor);
-        }
-        return;
-    }
+    if (move_cursor(editor, key, count)) return;
     switch (key) {
-    case ';':
-    case ',': {
-        Motion motion = repeat_find(editor, key == ',', count, false);
-        if (motion.valid) {
-            editor->cursor = motion.target;
-        }
-        return;
-    }
     case 'd':
     case 'c':
     case 'y':

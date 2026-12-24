@@ -34,4 +34,4 @@ constexpr char summary_heading[] = "This chat was compacted to free up context. 
 // compact_percent of the model's window, it is compacted first (before the
 // prompt, or between rounds of tool calls).
 [[nodiscard]] bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, size_t image_count,
-                             Events *events);
+                             Events *events, const char *steering_token);

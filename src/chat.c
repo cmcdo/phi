@@ -195,31 +195,13 @@ static bool make_id(char *out, size_t out_size)
     return true;
 }
 
-static bool write_whole(int fd, const char *data, size_t length, const char *path)
-{
-    size_t done = 0;
-    while (done < length) {
-        ssize_t written = write(fd, data + done, length - done);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
-            report("write %s: %s", path, strerror(errno));
-            return false;
-        }
-        done += (size_t)written;
-    }
-    return true;
-}
-
-// Writes one whole line with a single write() on an O_APPEND descriptor.
 static bool append_line(Chat *chat, const Buf *line)
 {
     int fd = chat->fd;
     if (chat->stage_fd >= 0) {
         fd = chat->stage_fd;
     }
-    if (!write_whole(fd, line->data, line->length, chat->path)) {
+    if (!write_all_fd(fd, line->data, line->length, chat->path)) {
         return false;
     }
     chat->file_bytes += line->length;
@@ -245,7 +227,7 @@ bool chat_publish_stage(Chat *chat)
         while (length && data[length - 1] != '\n') {
             length--;
         }
-        bool ok = write_whole(chat->fd, data, length, chat->path);
+        bool ok = write_all_fd(chat->fd, data, length, chat->path);
         munmap((void *)data, (size_t)info.st_size);
         if (!ok) {
             return false;
@@ -502,6 +484,25 @@ static bool append_item_line(Chat *chat, const char *key, const char *json, size
                            chat->file_bytes - line.length, line.length, item_start);
     }
     buf_free(&line);
+    return ok;
+}
+
+// Adds the user's message: the text, then any media attached to it.
+bool chat_append_user(Chat *chat, const char *text, const Buf *parts, const char *tag)
+{
+    Buf item;
+    buf_init(&item, max_line_bytes);
+    bool ok = buf_append_str(&item, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\","
+                                    "\"text\":") &&
+              json_append_string(&item, text, strlen(text)) && buf_append_str(&item, "}");
+    if (parts && parts->length) ok = ok && buf_append(&item, parts->data, parts->length);
+    ok = ok && buf_append_str(&item, "]}");
+    if (ok && tag) {
+        ok = chat_append_tagged(chat, item.data, item.length, tag);
+    } else if (ok) {
+        ok = chat_append_item(chat, item.data, item.length);
+    }
+    buf_free(&item);
     return ok;
 }
 
@@ -1326,6 +1327,16 @@ static bool read_run(Chat *chat, const JsonDoc *doc, int run)
     return true;
 }
 
+const RunRecord *chat_find_run(const Chat *chat, const char *token)
+{
+    for (size_t i = chat->run_count; i > 0; i--) {
+        if (strcmp(chat->runs[i - 1].work, token) == 0) {
+            return &chat->runs[i - 1];
+        }
+    }
+    return nullptr;
+}
+
 bool chat_record_run(const char *id, const char *work, long long started_ms, long long ended_ms,
                      RunOutcome outcome, const char *errors, size_t errors_length)
 {
@@ -1352,7 +1363,7 @@ bool chat_record_run(const char *id, const char *work, long long started_ms, lon
             ok = false;
         }
     }
-    ok = ok && write_whole(fd, line.data, line.length, path);
+    ok = ok && write_all_fd(fd, line.data, line.length, path);
     if (fd >= 0) {
         close(fd);
     }
@@ -2077,7 +2088,7 @@ bool chat_delete(const char *id)
 {
     // Its jobs first: they would write to the chat's folder.
     bool jobs_gone = jobs_delete(id);
-    const char *suffixes[] = {".jsonl", ".index", ".lock", ".queue", ".queue.lock", ".events", ".events.new", ".seen", ".temp", ".star", ".title", ".pending"};
+    const char *suffixes[] = {".jsonl", ".index", ".lock", ".queue", ".queue.lock", ".steering", ".events", ".events.new", ".seen", ".temp", ".star", ".title", ".pending"};
     // Room for the images folder and a name in it.
     char path[4500];
     bool ok = jobs_gone;

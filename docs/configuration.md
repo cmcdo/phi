@@ -47,8 +47,9 @@ While Phi is working, Enter sends text as steering for the next request.
 Pending steering appears above the composer. In insert mode with an empty
 composer and no attachments, press `↑` to take back the newest pending
 steer. It leaves the queue immediately. Edit and press Enter to send it
-again, or clear the draft to discard it. After the runner takes a steer,
-it appears in the transcript and you can send a correction instead.
+again, or clear the draft to discard it. A steer stays queued until Phi saves it in
+the transcript. If the runner crashes, `/resume` runs any remaining queued
+work without adding the saved steer to the transcript twice.
 `/queue` messages wait for a separate turn and are not recalled by `↑`.
 
 Drag to select transcript text. Hold at the top or bottom edge to scroll,
@@ -105,7 +106,10 @@ The `restart` tool asks only the window that submitted the prompt to run
 `/restart` after a successful final reply. The normal build and startup checks still apply. The tool cannot
 see their result in the same turn. Switching chats, typing a draft, or keeping
 a shell alive (even hidden) can prevent the restart. Use `/restart` yourself
-when ready. Reopening a chat never replays a request.
+when ready. A manual restart keeps your current position. An automatic restart
+returns to where you were before pressing Enter unless you scrolled again
+while waiting. At the bottom, Phi continues following new output. Reopening
+a chat never replays a request.
 
 ## Extensions
 

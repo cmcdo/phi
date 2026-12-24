@@ -18,6 +18,9 @@ void screen_init(Screen *screen)
     screen->cursor_row = 0;
     screen->cursor_column = 0;
     screen->cursor_shape = CURSOR_HIDDEN;
+    screen->front_cursor_row = 0;
+    screen->front_cursor_column = 0;
+    screen->front_cursor_shape = CURSOR_HIDDEN;
 }
 
 void screen_free(Screen *screen)
@@ -338,8 +341,13 @@ static bool append_codepoint(Buf *out, uint32_t codepoint)
 
 bool screen_render(Screen *screen, Buf *out)
 {
-    // Synchronized update: terminals that know it show the frame at once.
-    bool ok = buf_append_str(out, "\x1b[?2026h\x1b[?25l");
+    // Start a synchronized update only when there's something to show.
+    bool changed = screen->cursor_shape != screen->front_cursor_shape ||
+                   (screen->cursor_shape != CURSOR_HIDDEN &&
+                    (screen->cursor_row != screen->front_cursor_row ||
+                     screen->cursor_column != screen->front_cursor_column));
+    const char *begin = "\x1b[?2026h\x1b[?25l";
+    bool ok = !changed || buf_append_str(out, begin);
     // An invalidated front already forces every cell to be overwritten.
     // Clearing first would expose a blank frame on some terminals.
     Style current = {0, 0, 0xff};
@@ -359,6 +367,10 @@ bool screen_render(Screen *screen, Buf *out)
         }
         if (first < 0) {
             continue;
+        }
+        if (!changed) {
+            if (!buf_append_str(out, begin)) return false;
+            changed = true;
         }
         // Widen the span to whole wide characters, old and new.
         if (first > 0 && (back[first].width == 0 || front[first].width == 0)) {
@@ -401,6 +413,7 @@ bool screen_render(Screen *screen, Buf *out)
             ok = ok && append_codepoint(out, cell->codepoint);
         }
     }
+    if (!changed) return true;
     if (ok && screen->cursor_shape != CURSOR_HIDDEN) {
         int shape = 2;
         if (screen->cursor_shape == CURSOR_BAR) {
@@ -409,5 +422,10 @@ bool screen_render(Screen *screen, Buf *out)
         ok = buf_appendf(out, "\x1b[%d;%dH\x1b[%d q\x1b[?25h", screen->cursor_row + 1, screen->cursor_column + 1, shape);
     }
     ok = ok && buf_append_str(out, "\x1b[0m\x1b[?2026l");
+    if (ok) {
+        screen->front_cursor_row = screen->cursor_row;
+        screen->front_cursor_column = screen->cursor_column;
+        screen->front_cursor_shape = screen->cursor_shape;
+    }
     return ok;
 }

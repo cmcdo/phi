@@ -138,7 +138,7 @@ those rules, removes the prompt and message glyphs, and uses two columns of inte
 |-----|--------|----------|
 | `layout.anchor` | `bottom`: the chat sits on the prompt. `top`: it hangs from the top until it fills the screen | bottom |
 | `layout.margin` | columns kept free left and right, 0–8 | 1 |
-| `layout.gap` | blank rows between blocks, and above the prompt's panel, 0–2 | 1 |
+| `layout.gap` | blank rows between blocks and above the prompt panel, 0–2; no extra gap before a direct reply | 1 |
 | `transcript.max_width` | centre the transcript within this many columns, including padding; 0–2000, 0 uses all available space | 0 |
 | `user.padding`, `answer.padding`, `tool.padding`, `prompt.padding` | extra columns inside each side, 0–8 | 0 |
 | `user.padding_y`, `answer.padding_y`, `tool.padding_y`, `prompt.padding_y` | extra rows above and below each block, 0–3 | 0 |

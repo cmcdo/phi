@@ -45,6 +45,8 @@ size_t abbreviate_home(char *path, size_t length);
 
 // Reads a whole file. Fails if it is larger than limit_bytes.
 [[nodiscard]] bool read_file(const char *path, Buf *out, size_t limit_bytes);
+// Retries interrupted and short writes. The path is for diagnostics.
+[[nodiscard]] bool write_all_fd(int fd, const char *data, size_t length, const char *path);
 // Writes a file by writing a temporary file beside it and renaming it into
 // place, so readers never see a partial file.
 [[nodiscard]] bool write_file_atomic(const char *path, const char *data, size_t length, mode_t mode);

@@ -681,6 +681,10 @@ static bool tool_block(BlockKind kind)
 
 int transcript_gap(const Theme *theme, BlockKind before, BlockKind after)
 {
+    // The live thinking line belongs directly under the current activity.
+    if (after == BLOCK_SPINNER) return 0;
+    // Keep a direct reply with its question, not the next turn.
+    if (before == BLOCK_USER && after == BLOCK_ANSWER) return 0;
     // Calls sit with their results. Give the timing line space after prose.
     if (after == BLOCK_RESULT || (after == BLOCK_DONE && before != BLOCK_ANSWER)) {
         return 0;
@@ -2145,6 +2149,7 @@ static bool layout_content(const Block *block, const Theme *theme, Writer writer
         set_gutters(&writer, first, rest, style_of(theme->muted, 0));
         return put_text(&writer, block->text, block->length, style_of(theme->faint, 0)) && end_line(&writer);
     case BLOCK_TOOL_SUMMARY:
+    case BLOCK_SPINNER:
     case BLOCK_NOTICE: {
         Style notice = style_of(theme->muted, 0);
         if (block->kind == BLOCK_TOOL_SUMMARY) {

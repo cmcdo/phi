@@ -13,13 +13,16 @@ SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-fram
 LDLIBS = -lssl -lcrypto -lm
 MAKEFLAGS += -j$(shell nproc) --no-print-directory
 
-SOURCES = src/util.c src/json.c src/tls.c src/http.c src/sse.c src/auth.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/codex.c src/agent.c src/term.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/inscription.c src/models.c src/complete.c src/runner.c src/board.c src/clipboard.c src/composer.c src/shell.c src/ui.c
-TEST_SOURCES = src/clipboard.c src/board.c src/util.c src/json.c src/http.c src/sse.c src/tls.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/inscription.c src/auth.c src/models.c src/complete.c src/runner.c src/agent.c src/codex.c
-BENCH_SOURCES = src/util.c src/json.c src/tls.c src/http.c src/chat.c src/jobs.c
+UI_SOURCES = src/composer.c src/shell.c src/ui_state.c src/ui_draw.c
+SOURCES = src/util.c src/json.c src/tls.c src/http.c src/sse.c src/auth.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/codex.c src/agent.c src/term.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/inscription.c src/models.c src/complete.c src/runner.c src/board.c src/clipboard.c $(UI_SOURCES) src/ui.c
+TEST_SOURCES = src/clipboard.c src/board.c src/util.c src/json.c src/http.c src/sse.c src/tls.c src/chat.c src/video.c src/jobs.c src/patch.c src/tools.c src/extensions.c src/events.c src/keys.c src/rc.c src/bindings.c src/screen.c src/editor.c src/theme.c src/transcript.c src/motion.c src/inscription.c src/auth.c src/models.c src/complete.c src/runner.c src/agent.c src/codex.c $(UI_SOURCES)
+BENCH_SOURCES = src/util.c src/json.c src/tls.c src/http.c src/chat.c src/jobs.c src/video.c
 
 # Phi's objects, and the tests' (built with the sanitizers), kept apart.
 OBJECTS = $(patsubst src/%.c,build/obj/%.o,$(SOURCES) src/main.c)
-TEST_OBJECTS = $(patsubst src/%.c,build/test/%.o,$(TEST_SOURCES)) build/test/unit.o
+UNIT_SOURCES = tests/unit.c $(sort $(wildcard tests/unit/*.c))
+UNIT_OBJECTS = $(patsubst tests/%.c,build/test/%.o,$(UNIT_SOURCES))
+TEST_OBJECTS = $(patsubst src/%.c,build/test/%.o,$(TEST_SOURCES)) $(UNIT_OBJECTS)
 BENCH_OBJECTS = $(patsubst src/%.c,build/obj/%.o,$(BENCH_SOURCES)) build/obj/bench_chat.o
 
 # One descriptor per folder. Include all filenames in the generated list:
@@ -91,7 +94,8 @@ build/obj/bench_chat.o: tests/bench_chat.c | build/obj
 build/test/%.o: src/%.c | build/test
 	$(CC) $(CFLAGS) -O1 $(SANITIZE) -MMD -MP -c $< -o $@
 
-build/test/unit.o: tests/unit.c | build/test
+$(UNIT_OBJECTS): build/test/%.o: tests/%.c | build/test
+	mkdir -p $(@D)
 	$(CC) $(CFLAGS) -O1 $(SANITIZE) -Isrc -MMD -MP -c $< -o $@
 
 build/obj build/test:
@@ -110,7 +114,7 @@ build/bench_chat: $(BENCH_OBJECTS)
 	$(CC) $(CFLAGS) $(BENCH_OBJECTS) -o $@ $(LDLIBS)
 
 # Offline developer tool. Keep all font and PNG dependencies out of Phi.
-# The preview translation unit includes ui.c to drive its private draw path.
+# Share state and drawing with Phi, but not its entry point or terminal loop.
 PREVIEW_OBJECTS = $(filter-out build/obj/main.o build/obj/ui.o,$(OBJECTS)) build/obj/preview.o
 .PHONY: preview check-preview
 preview: phi build/preview

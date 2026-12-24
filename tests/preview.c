@@ -1,7 +1,13 @@
-// The preview is a separate program. Compile the real UI in this translation
-// unit so fixtures can populate its private state without a second layout API.
-#include "../src/ui.c"
+// Populate the same UI state and draw the same frame as the terminal client.
+#include "ui_internal.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <pango/pangocairo.h>
 
 // Only this binary links with the two clock wrappers. No real sleeps, and
@@ -249,7 +255,7 @@ static bool prepare(Ui *ui, const Preview *p)
     snprintf(ui->path, sizeof ui->path, "~/work/atlas");
     snprintf(ui->model, sizeof ui->model, "%s", default_model);
     snprintf(ui->effort, sizeof ui->effort, "%s", default_effort);
-    welcome_again(ui);
+    ui_welcome_again(ui);
     frame_ms = p->time_ms;
     while (ui->mascot.next_ms <= frame_ms) {
         bool moved = mascot_step(&ui->mascot, &ui->theme, ui->mascot.next_ms);
@@ -265,7 +271,7 @@ static bool prepare(Ui *ui, const Preview *p)
         return true;
     } else if (strcmp(p->scene, "departure") == 0) {
         frame_ms = 1;
-        begin_turn(ui, frame_ms);
+        ui_begin_turn(ui, frame_ms);
         ui->turn.working = true;
         frame_ms += p->time_ms;
         if (ui->theme.welcome_widget == &inscription_widget) {
@@ -290,13 +296,13 @@ static bool prepare(Ui *ui, const Preview *p)
         };
         if (p->time_ms < 200) return true;
         frame_ms = 200;
-        on_event_line(ui, events[0], strlen(events[0]));
+        ui_on_event_line(ui, events[0], strlen(events[0]));
         if (p->time_ms >= 1501) {
             frame_ms = 1501;
             for (size_t i = 1; i < sizeof events / sizeof events[0]; i++) {
-                on_event_line(ui, events[i], strlen(events[i]));
+                ui_on_event_line(ui, events[i], strlen(events[i]));
             }
-            clear_response(ui);
+            ui_clear_response(ui);
         }
         frame_ms = p->time_ms;
     } else if (strcmp(p->scene, "steering") == 0) {
@@ -308,7 +314,7 @@ static bool prepare(Ui *ui, const Preview *p)
         ui->turn.working = true;
         ui->welcome_gone = true;
         if (!buf_append_str(&ui->stream_reasoning, "Checking the last iteration of the loop.")) return false;
-        update_fragment(ui, 0);
+        ui_update_fragment(ui, 0);
         return buf_append_str(&ui->stream_text, "The **last stop** is missing because `count - 1` excludes it. "
                               "I'll check the empty route too.");
     } else if (strcmp(p->scene, "done") == 0) {
@@ -319,10 +325,10 @@ static bool prepare(Ui *ui, const Preview *p)
             ui->done_pending = true;
             ui->turn.working = true;
             frame_ms = 0;
-            draw(ui);
+            ui_draw(ui);
             frame_ms = 4000;
             ui->turn.working = false;
-            draw(ui);
+            ui_draw(ui);
             frame_ms += p->time_ms;
         }
     } else if (strcmp(p->scene, "conversation") == 0 || strcmp(p->scene, "tools") == 0) {
@@ -576,7 +582,7 @@ int main(int argc, char **argv)
     }
     bool ok = prepare(ui, &p);
     if (ok) {
-        draw(ui);
+        ui_draw(ui);
         ok = write_png(&ui->screen, &p);
     }
     ui_free(ui);

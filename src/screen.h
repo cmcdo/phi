@@ -53,6 +53,9 @@ typedef struct {
     int cursor_row;
     int cursor_column;
     CursorShape cursor_shape;
+    int front_cursor_row;
+    int front_cursor_column;
+    CursorShape front_cursor_shape;
 } Screen;
 
 void screen_init(Screen *screen);
@@ -76,6 +79,7 @@ void screen_put_cells(Screen *screen, int row, const Cell *cells, int count);
 void screen_set_cursor(Screen *screen, int row, int column, CursorShape shape);
 
 // Appends the escape sequences that bring the terminal up to date to out.
+// Appends nothing if neither the cells nor the visible cursor changed.
 [[nodiscard]] bool screen_render(Screen *screen, Buf *out);
 
 // Makes codepoint_width use the C library's Unicode tables whatever the

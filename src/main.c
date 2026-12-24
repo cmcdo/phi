@@ -247,16 +247,6 @@ static bool print_events(EventsTail *tail, Printing *printing)
     return true;
 }
 
-static const RunRecord *find_run(const Chat *chat, const char *token)
-{
-    for (size_t i = chat->run_count; i > 0; i--) {
-        if (strcmp(chat->runs[i - 1].work, token) == 0) {
-            return &chat->runs[i - 1];
-        }
-    }
-    return nullptr;
-}
-
 // Prints the work's events until its run record appears, and says how it
 // ended. Ctrl-C asks the runner to stop it.
 static bool follow_work(const char *id, const char *token)
@@ -300,7 +290,7 @@ static bool follow_work(const char *id, const char *token)
         RunnerState state;
         ok = ok && runner_state(id, &state) && chat_refresh(&chat);
         if (ok) {
-            run = find_run(&chat, token);
+            run = chat_find_run(&chat, token);
             if (run == nullptr && !state.working) {
                 report("runner for %s stopped without recording this work", id);
                 ok = false;

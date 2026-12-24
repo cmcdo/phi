@@ -185,6 +185,8 @@ void chat_close(Chat *chat);
 // ~/.local/state/phi2/chats/<id>.lock. Refuses ids that are not chat ids.
 [[nodiscard]] bool chat_side_path(const char *id, const char *suffix, char *out, size_t size);
 
+// Most recent record for this work token, or nullptr if it hasn't finished.
+const RunRecord *chat_find_run(const Chat *chat, const char *token);
 // Appends a run record to chat id's file. For the lock's holder.
 [[nodiscard]] bool chat_record_run(const char *id, const char *work, long long started_ms, long long ended_ms,
                                    RunOutcome outcome, const char *errors, size_t errors_length);
@@ -207,6 +209,9 @@ const char *run_outcome_name(RunOutcome outcome);
 
 // Publish a worker's staged lines in order, then resume direct appends.
 [[nodiscard]] bool chat_publish_stage(Chat *chat);
+
+// User message with optional encoded attachments and a local delivery tag.
+[[nodiscard]] bool chat_append_user(Chat *chat, const char *text, const Buf *parts, const char *tag);
 
 // Appends one item (a JSON object) to the file and to memory. Line breaks
 // in it, which JSON allows only as whitespace, become spaces first.

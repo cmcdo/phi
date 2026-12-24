@@ -9,6 +9,7 @@
 //                current piece of work began, or 0 between pieces.
 //                PID is zero during a queue claim or crash recovery.
 //   <id>.queue   work waiting, one JSON object per line
+//   <id>.steering   in-flight delivery receipt and remaining queue
 //   <id>.pending     retractable token, prefixed with - if taken back
 //   <id>.queue.lock   stable lock while the queue is atomically replaced
 //   <id>.events  what the current response is doing (events.h); left
@@ -20,6 +21,7 @@
 // the queue. A first stop asks the worker to stop; a second kills it.
 #pragma once
 
+#include "chat.h"
 #include "util.h"
 #include <sys/types.h>
 
@@ -59,8 +61,9 @@ typedef struct {
 [[nodiscard]] bool runner_pending_steering(const char *id, Buf *text, Buf *latest);
 [[nodiscard]] bool runner_recall_steering(const char *id, const char *token, Buf *text);
 
-// Worker only, after a batch of tools. Ordinary follow-ups stay queued.
-[[nodiscard]] bool runner_take_steering(const char *id, Buf *text);
+// Worker only. Commit all steering between requests, or one specific
+// queued steer starting its own turn. Ordinary follow-ups stay queued.
+[[nodiscard]] bool runner_commit_steering(Chat *chat, const char *token, Buf *text);
 
 typedef struct {
     bool working;

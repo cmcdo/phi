@@ -227,6 +227,54 @@ bool runner_stop(const char *id, const char *token)
 
 // ---- The queue ----------------------------------------------------------
 
+// Under the queue lock, prepare the remaining queue before appending the
+// message. The tagged, complete JSONL item is the commit point. Until the
+// receipt is removed no other writer may change the queue, so installing
+// the remainder again after an interrupted rename is harmless.
+constexpr size_t receipt_limit = max_queue_bytes + 64;
+
+static bool recover_steering(const char *id)
+{
+    char path[4200], queue[4200];
+    if (!chat_side_path(id, ".steering", path, sizeof path)) return false;
+    if (access(path, F_OK) != 0 && errno == ENOENT) return true;
+
+    Buf receipt, tag;
+    buf_init(&receipt, receipt_limit);
+    buf_init(&tag, max_chat_tag);
+    bool ok = read_file(path, &receipt, receipt_limit);
+    size_t end = buf_line_end(&receipt, 0);
+    size_t index;
+    char expected[32];
+    int used = 0;
+    if (ok && (end >= receipt.length || end >= 64 ||
+               sscanf(receipt.data, "%zu %31s%n", &index, expected, &used) != 2 || (size_t)used != end ||
+               strncmp(expected, "steer-", 6) || strlen(expected) != 22 ||
+               strspn(expected + 6, "0123456789abcdef") != 16)) {
+        report("invalid steering receipt for %s", id);
+        ok = false;
+    }
+    Chat chat;
+    if (ok) {
+        ok = chat_open(&chat, id);
+        if (ok) {
+            if (chat.count > index) ok = chat_item_tag(&chat, index, &tag);
+            chat_close(&chat);
+        }
+    }
+    if (ok && tag.length && !strcmp(tag.data, expected)) {
+        ok = chat_side_path(id, ".queue", queue, sizeof queue) &&
+             write_file_atomic(queue, receipt.data + end + 1, receipt.length - end - 1, 0600);
+    }
+    if (ok && unlink(path) != 0) {
+        report("remove %s: %s", path, strerror(errno));
+        ok = false;
+    }
+    buf_free(&tag);
+    buf_free(&receipt);
+    return ok;
+}
+
 // Lock a stable inode, not the queue we replace by rename.
 static int lock_queue(const char *id)
 {
@@ -241,6 +289,10 @@ static int lock_queue(const char *id)
     }
     if (!set_lock(fd, F_WRLCK, true)) {
         report("lock %s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!recover_steering(id)) {
         close(fd);
         return -1;
     }
@@ -485,6 +537,7 @@ static bool decode_work(const char *line, size_t length, QueuedWork *work)
         }
         buf_free(&path);
     }
+    if (ok && work->kind == WORK_STEER && work->image_count) ok = false;
     json_free(&doc);
     if (!ok) {
         report("a damaged line in the queue");
@@ -514,19 +567,44 @@ static bool claim_work(const char *id, int *runner_fd, QueuedWork *work)
     } else if (ok) {
         size_t end = buf_line_end(&all, 0);
         work->started_ms = wall_time_ms();
-        ok = decode_work(all.data, end, work) && write_state(*runner_fd, 0, work->started_ms, work->token) &&
-             write_file_atomic(path, all.data + end + 1, all.length - end - 1, 0600);
+        ok = decode_work(all.data, end, work) && write_state(*runner_fd, 0, work->started_ms, work->token);
+        // Steering is removed only when the worker saves its user message.
+        if (ok && work->kind != WORK_STEER) {
+            ok = write_file_atomic(path, all.data + end + 1, all.length - end - 1, 0600);
+        }
     }
     buf_free(&all);
     close(fd);
     return ok;
 }
 
+static bool commit_steering(Chat *chat, const char *text, const char *queue, const char *rest, size_t length)
+{
+    char path[4200], token[24], tag[32];
+    if (chat->stage_fd >= 0 || !chat_side_path(chat->id, ".steering", path, sizeof path) ||
+        !make_token(token, sizeof token)) return false;
+    snprintf(tag, sizeof tag, "steer-%s", token);
+    Buf receipt;
+    buf_init(&receipt, receipt_limit);
+    bool ok = buf_appendf(&receipt, "%zu %s\n", chat->count, tag) && buf_append(&receipt, rest, length) &&
+              write_file_atomic(path, receipt.data, receipt.length, 0600);
+    buf_free(&receipt);
+    // On any failure leave the receipt for the next holder of the lock.
+    if (!ok || !chat_append_user(chat, text, nullptr, tag) || !write_file_atomic(queue, rest, length, 0600)) {
+        return false;
+    }
+    if (unlink(path) != 0) {
+        report("remove %s: %s", path, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 // Readers see an atomic snapshot. Both consumers use the same queue lock:
 // the worker takes all steering, or the editor gets one exact token first.
 typedef enum { STEER_PREVIEW, STEER_RECALL, STEER_TAKE } SteeringAction;
 
-static bool steering_queue(const char *id, SteeringAction action, const char *token, Buf *out, Buf *latest)
+static bool steering_queue(const char *id, SteeringAction action, const char *token, Buf *out, Buf *latest, Chat *chat)
 {
     buf_clear(out);
     char path[4200];
@@ -558,7 +636,7 @@ static bool steering_queue(const char *id, SteeringAction action, const char *to
             break;
         }
         bool match = json_string_is(&doc, json_get(&doc, 0, "kind"), "steer");
-        if (match && action == STEER_RECALL) {
+        if (match && token) {
             match = json_string_is(&doc, json_get(&doc, 0, "token"), token);
         }
         if (match) {
@@ -575,8 +653,10 @@ static bool steering_queue(const char *id, SteeringAction action, const char *to
         json_free(&doc);
         pos += length + 1;
     }
-    if (action == STEER_RECALL && !out->length) ok = false;
-    if (ok && action != STEER_PREVIEW && rest != all.length) {
+    if (token && !out->length) ok = false;
+    if (ok && rest != all.length && action == STEER_TAKE) {
+        ok = out->length && commit_steering(chat, out->data, path, all.data, rest);
+    } else if (ok && action == STEER_RECALL) {
         ok = write_file_atomic(path, all.data, rest, 0600);
     }
     buf_free(&all);
@@ -588,17 +668,17 @@ static bool steering_queue(const char *id, SteeringAction action, const char *to
 bool runner_pending_steering(const char *id, Buf *text, Buf *latest)
 {
     buf_clear(latest);
-    return steering_queue(id, STEER_PREVIEW, nullptr, text, latest);
+    return steering_queue(id, STEER_PREVIEW, nullptr, text, latest, nullptr);
 }
 
 bool runner_recall_steering(const char *id, const char *token, Buf *text)
 {
-    return token[0] && steering_queue(id, STEER_RECALL, token, text, nullptr);
+    return token[0] && steering_queue(id, STEER_RECALL, token, text, nullptr, nullptr);
 }
 
-bool runner_take_steering(const char *id, Buf *out)
+bool runner_commit_steering(Chat *chat, const char *token, Buf *out)
 {
-    return steering_queue(id, STEER_TAKE, nullptr, out, nullptr);
+    return steering_queue(chat->id, STEER_TAKE, token, out, nullptr, chat);
 }
 
 // The queue lock serializes the two possible decisions. A token, not a
@@ -699,8 +779,10 @@ static int do_work(const char *id, const QueuedWork *work, int stage_fd)
         snprintf(events.token, sizeof events.token, "%s", work->token);
         switch (work->kind) {
         case WORK_PROMPT:
+            ok = agent_run(&chat, work->text.data, work->image_list, work->image_count, &events, nullptr);
+            break;
         case WORK_STEER:
-            ok = agent_run(&chat, work->text.data, work->image_list, work->image_count, &events);
+            ok = agent_run(&chat, work->text.data, nullptr, 0, &events, work->token);
             break;
         case WORK_EXTENSION:
             ok = !work->image_count && agent_close_calls(&chat) && extensions_work(&chat, work->text.data, &events);
@@ -1032,6 +1114,13 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work, int st
         close_calls(id, work->token);
     } else if (outcome != RUN_DONE) {
         close_calls(id, nullptr);
+    }
+    // Do not continually retry a steer that failed before it was committed.
+    if (work->kind == WORK_STEER && outcome != RUN_DONE) {
+        int fd = lock_queue(id);
+        bool pending;
+        if (fd < 0 || !claim_pending(id, work->token, &pending) || pending) terminating = 1;
+        if (fd >= 0) close(fd);
     }
     bool recorded = chat_record_run(id, work->token, started_ms, wall_time_ms(), outcome, text, errors.length);
     buf_free(&errors);

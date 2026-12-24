@@ -329,7 +329,7 @@ bool read_file(const char *path, Buf *out, size_t limit_bytes)
     return true;
 }
 
-static bool write_all_fd(int fd, const char *data, size_t length, const char *path)
+bool write_all_fd(int fd, const char *data, size_t length, const char *path)
 {
     size_t done = 0;
     while (done < length) {
