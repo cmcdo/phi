@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="230" viewBox="0 0 900 230">
+  <title>Opening an empty chat versus about 400,000 tokens of uncompacted text</title>
+  <rect width="900" height="230" fill="black"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#eee8da" font-size="20">
+    <text x="32" y="47">Chat</text>
+    <text x="490" y="47" text-anchor="end">Time to first frame</text>
+    <text x="862" y="47" text-anchor="end">Private memory</text>
+    <path d="M32 68H862" stroke="#343437"/>
+    <text x="32" y="120">Empty</text>
+    <text x="32" y="187">≈400k tokens</text>
+    <g fill="#a2afff" font-size="32" text-anchor="end">
+      <text x="490" y="122">1.7 ms</text>
+      <text x="490" y="189">4.1 ms</text>
+      <text x="862" y="122">2.0 MiB</text>
+      <text x="862" y="189">3.8 MiB</text>
+    </g>
+  </g>
+</svg>
