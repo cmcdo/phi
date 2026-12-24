@@ -36,7 +36,7 @@ typedef struct {
 static void usage(FILE *file)
 {
     fputs("usage: phi preview [options]\n"
-          "  --scene conversation|tools|stream|welcome|departure|editor|board\n"
+          "  --scene conversation|done|tools|command|stream|steering|summary|welcome|departure|editor|board\n"
           "  --chat ID          saved transcript instead of a sample scene\n"
           "  --theme NAME       installed theme (default: current theme)\n"
           "  --theme-file FILE  standalone theme over built-in defaults\n"
@@ -176,6 +176,8 @@ static bool snapshot(Ui *ui, const Preview *p)
         const char *file = "conversation";
         if (strcmp(p->scene, "tools") == 0) {
             file = "tools";
+        } else if (strcmp(p->scene, "command") == 0) {
+            file = "command";
         }
         snprintf(base, 64, "/../tests/preview/%s.jsonl", file);
     }
@@ -266,12 +268,63 @@ static bool prepare(Ui *ui, const Preview *p)
         begin_turn(ui, frame_ms);
         ui->turn.working = true;
         frame_ms += p->time_ms;
+        if (ui->theme.welcome_widget == &inscription_widget) {
+            strcpy(ui->submitted.token, "preview");
+            buf_init(&ui->submitted.text, 1024);
+            return buf_append_str(&ui->submitted.text, "Check the last stop.") &&
+                   buf_append_str(&ui->stream_text, "Checking the loop.");
+        }
+    } else if (strcmp(p->scene, "command") == 0) {
+        ui->turn.working = true;
+        if (!buf_append_str(&ui->running_tool, "bash  grep -n parse_field src/parser.c")) return false;
+        return snapshot(ui, p);
+    } else if (strcmp(p->scene, "summary") == 0) {
+        ui->turn.working = true;
+        ui->welcome_gone = true;
+        // Exercise a real response boundary and a tool without a new summary.
+        const char *events[] = {
+            "{\"kind\":\"reasoning\",\"text\":\"**Checking the last iteration of the loop**\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}",
+            "{\"kind\":\"stream_end\",\"text\":\"\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}",
+            "{\"kind\":\"tool_start\",\"text\":\"read  src/parser.c\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}",
+            "{\"kind\":\"tool_done\",\"text\":\"\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}",
+        };
+        if (p->time_ms < 200) return true;
+        frame_ms = 200;
+        on_event_line(ui, events[0], strlen(events[0]));
+        if (p->time_ms >= 1501) {
+            frame_ms = 1501;
+            for (size_t i = 1; i < sizeof events / sizeof events[0]; i++) {
+                on_event_line(ui, events[i], strlen(events[i]));
+            }
+            clear_response(ui);
+        }
+        frame_ms = p->time_ms;
+    } else if (strcmp(p->scene, "steering") == 0) {
+        ui->turn.working = true;
+        ui->welcome_gone = true;
+        return buf_append_str(&ui->steering.latest, "preview") &&
+               buf_append_str(&ui->steering.text, "Keep the original function signature.\n\nCheck empty routes too.");
     } else if (strcmp(p->scene, "stream") == 0) {
         ui->turn.working = true;
         ui->welcome_gone = true;
-        return buf_append_str(&ui->stream_reasoning, "Checking the last iteration of the loop.") &&
-               buf_append_str(&ui->stream_text, "The **last stop** is missing because `count - 1` excludes it. "
+        if (!buf_append_str(&ui->stream_reasoning, "Checking the last iteration of the loop.")) return false;
+        update_fragment(ui, 0);
+        return buf_append_str(&ui->stream_text, "The **last stop** is missing because `count - 1` excludes it. "
                               "I'll check the empty route too.");
+    } else if (strcmp(p->scene, "done") == 0) {
+        if (!snapshot(ui, p)) return false;
+        if (ui->theme.done_fade && ui->chat.run_count) {
+            // The completion may precede the spinner leaving by longer
+            // than the entire fade. Measure preview time from its release.
+            ui->done_pending = true;
+            ui->turn.working = true;
+            frame_ms = 0;
+            draw(ui);
+            frame_ms = 4000;
+            ui->turn.working = false;
+            draw(ui);
+            frame_ms += p->time_ms;
+        }
     } else if (strcmp(p->scene, "conversation") == 0 || strcmp(p->scene, "tools") == 0) {
         if (!snapshot(ui, p)) {
             return false;

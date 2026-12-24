@@ -115,6 +115,11 @@ static const char builtin_theme[] =
     "welcome.transition dissolve\n"
     "welcome.transition.ms 400\n";
 
+// The default look, laid over the built-in theme when no file is named phi.
+static const char default_theme[] =
+#include "default_theme.inc"
+    ;
+
 // ---- Keys ---------------------------------------------------------------
 
 typedef enum {
@@ -183,6 +188,7 @@ static const KeySpec key_specs[] = {
     {"border", VALUE_COLOR, FIELD(border), 0, 0, nullptr},
     {"user_background", VALUE_COLOR, FIELD(user_background), 0, 0, nullptr},
     {"prompt_background", VALUE_COLOR, FIELD(prompt_background), 0, 0, nullptr},
+    {"prompt_command", VALUE_COLOR, FIELD(prompt_command), 0, 0, nullptr},
     {"prompt_text", VALUE_COLOR, FIELD(prompt_text), 0, 0, nullptr},
     {"replace", VALUE_COLOR, FIELD(replace), 0, 0, nullptr},
     {"footer_text", VALUE_COLOR, FIELD(footer_text), 0, 0, nullptr},
@@ -284,9 +290,14 @@ static const KeySpec key_specs[] = {
     {"spinner.interval", VALUE_INT, FIELD(spinner_interval_ms), 16, 5000, nullptr},
     {"spinner.word", VALUE_LIST, FIELD(spinner_words), 0, 0, nullptr},
     {"spinner.rotate", VALUE_INT, FIELD(spinner_rotate_s), 0, 3600, nullptr},
+    {"spinner.pulse", VALUE_COLOR, FIELD(spinner_pulse), 0, 0, nullptr},
     {"spinner.shimmer", VALUE_BOOL, FIELD(spinner_shimmer), 0, 0, nullptr},
+    {"spinner.summaries", VALUE_BOOL, FIELD(spinner_summaries), 0, 0, nullptr},
+    {"spinner.fragments", VALUE_BOOL, FIELD(spinner_fragments), 0, 0, nullptr},
     {"spinner.stats", VALUE_BOOL, FIELD(spinner_stats), 0, 0, nullptr},
     {"done.word", VALUE_LIST, FIELD(done_words), 0, 0, nullptr},
+    {"done.rules", VALUE_BOOL, FIELD(done_rules), 0, 0, nullptr},
+    {"done.fade", VALUE_BOOL, FIELD(done_fade), 0, 0, nullptr},
     {"done.clock", VALUE_BOOL, FIELD(done_clock), 0, 0, nullptr},
     {"done.align", VALUE_CHOICE, FIELD(done_align), 0, 0, align_choices},
 
@@ -295,6 +306,7 @@ static const KeySpec key_specs[] = {
     {"welcome.line", VALUE_TEMPLATE_LIST, FIELD(welcome_lines), 0, 0, nullptr},
     {"welcome.art", VALUE_ART, 0, 0, 0, nullptr},
     {"welcome.blink", VALUE_BLINK, 0, 0, 0, nullptr},
+    {"welcome.glint", VALUE_COLOR, FIELD(glint), 0, 0, nullptr},
     {"welcome.gesture", VALUE_GESTURE, 0, 16, 5000, nullptr},
     {"welcome.frame", VALUE_FRAME, 0, 0, 0, nullptr},
     {"welcome.row", VALUE_ROW, 0, 0, 0, nullptr},
@@ -527,7 +539,9 @@ static bool set_value(Parser *parser, int key_index, const char *value, size_t l
         }
         // A disabled extension must not prevent startup or /extensions.
         theme->welcome_widget = nullptr;
-        if (length != 3 || memcmp(value, "art", 3) != 0) {
+        if (length == 11 && !memcmp(value, "inscription", 11)) {
+            theme->welcome_widget = &inscription_widget;
+        } else if (length != 3 || memcmp(value, "art", 3) != 0) {
             theme->welcome_widget = extensions_widget(value, length);
         }
         return true;
@@ -933,6 +947,22 @@ static bool config_path(const char *relative, char *out, size_t size)
     return true;
 }
 
+static bool load_default(Theme *theme)
+{
+    if (!theme_builtin(theme)) {
+        return false;
+    }
+    Buf reason;
+    buf_init(&reason, 1024);
+    bool ok = theme_parse(theme, default_theme, sizeof default_theme - 1, &reason);
+    if (!ok) {
+        report("the default theme is broken: %s", reason.data);
+        theme_free(theme);
+    }
+    buf_free(&reason);
+    return ok;
+}
+
 static bool load_base(Theme *theme, const char *name)
 {
     if (!valid_name(name)) {
@@ -947,7 +977,7 @@ static bool load_base(Theme *theme, const char *name)
     }
     if (access(path, F_OK) != 0 && errno == ENOENT) {
         if (strcmp(name, "phi") == 0) {
-            return theme_builtin(theme);
+            return load_default(theme);
         }
         report("there is no theme named %s (looked for %s)", name, path);
         return false;

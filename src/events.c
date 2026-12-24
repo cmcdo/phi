@@ -20,6 +20,7 @@ static const char *const kind_names[] = {
     [EVENT_TOOL_DONE] = "tool_done",
     [EVENT_NOTICE] = "notice",
     [EVENT_COMPACTING] = "compacting",
+    [EVENT_RESTART] = "restart",
 };
 constexpr size_t kind_count = sizeof kind_names / sizeof kind_names[0];
 
@@ -210,6 +211,8 @@ static bool print_event(Events *events, const Event *event)
             return false;
         }
         fprintf(stderr, "%.*s\n", (int)event->text_length, event->text);
+        return true;
+    case EVENT_RESTART:
         return true;
     case EVENT_COMPACTING:
         if (!finish_stream_output(events)) {

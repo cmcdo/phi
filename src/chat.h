@@ -11,6 +11,7 @@
 //                                              marks a chat deleted on quitting
 //   {"item":{...}}                             one context item
 //   A tool result may have a sibling "diff" string for display only.
+//   An extension may put a local "tag" before "item" on a message.
 //   {"settings":{"model":...,"effort":...}}    a later change of model or effort
 //   {"usage":{"context_tokens":N}}             how big the context was at the
 //                                              last response
@@ -121,6 +122,9 @@ typedef struct {
     Buf tools_json;
     // Worker-only overlay. Never written to the log or inherited by branches.
     Buf prompt_tools_json;
+    // Only a foreground submission can ask its own UI to restart.
+    bool can_restart;
+    bool restart_requested;
     // Live JSON and previews, plus an index of all items.
     Buf items;
     HistoryChunk *history;
@@ -207,6 +211,11 @@ const char *run_outcome_name(RunOutcome outcome);
 // Appends one item (a JSON object) to the file and to memory. Line breaks
 // in it, which JSON allows only as whitespace, become spaces first.
 [[nodiscard]] bool chat_append_item(Chat *chat, const char *json, size_t length);
+// Optional local label on the JSONL wrapper, never part of the model item.
+// Only for committed messages. Not copied when branching.
+constexpr size_t max_chat_tag = 1024;
+[[nodiscard]] bool chat_append_tagged(Chat *chat, const char *json, size_t length, const char *tag);
+[[nodiscard]] bool chat_item_tag(const Chat *chat, size_t index, Buf *tag);
 [[nodiscard]] bool chat_append_result(Chat *chat, const char *json, size_t length, const Buf *diff);
 // Appends a compaction summary (a JSON item): requests start from it.
 [[nodiscard]] bool chat_append_summary(Chat *chat, const char *json, size_t length);

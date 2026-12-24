@@ -53,7 +53,6 @@ typedef struct {
     int cursor_row;
     int cursor_column;
     CursorShape cursor_shape;
-    unsigned refresh_band;
 } Screen;
 
 void screen_init(Screen *screen);
@@ -63,8 +62,6 @@ void screen_free(Screen *screen);
 [[nodiscard]] bool screen_resize(Screen *screen, int rows, int columns);
 // Forgets what the terminal shows (after anything else drew on it).
 void screen_invalidate(Screen *screen);
-// While animating, replace every cell within six frames, without clearing.
-void screen_refresh_animation(Screen *screen);
 
 // Fills the whole back grid with spaces in style.
 void screen_clear(Screen *screen, Style style);

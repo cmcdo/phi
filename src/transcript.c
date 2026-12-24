@@ -340,6 +340,14 @@ void transcript_activity(ToolActivity *activity, char *line, size_t size)
     if (used > 0) {
         line[0] -= 'a' - 'A';
     }
+    if (activity->pending[0]) {
+        const char *prefix = "Running ";
+        if (used > 0) {
+            prefix = " · running ";
+        }
+        snprintf(line + used, size - used, "%s%s", prefix, activity->pending);
+        activity->pending[0] = '\0';
+    }
     activity->group = (ToolGroup){0};
     activity->reads = 0;
     activity->writes = 0;
@@ -580,13 +588,24 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
         if (result != index) {
             block->status = call_status(chat, result);
         }
+        // Reserve the same row while a compact tool is pending, but never
+        // label an abandoned call in saved history as running.
+        bool pending = activity->live && index + 1 == chat->count && span->partner == 0;
+        bool completed = block->status == STATUS_OK && chat->spans[result].diff_bytes == 0;
         size_t *count = nullptr;
-        if (theme->tool_compact && block->status == STATUS_OK && chat->spans[result].diff_bytes == 0 &&
+        if (theme->tool_compact && (pending || completed) &&
             json_string_value(&doc, json_get(&doc, 0, "name"), scratch)) {
             count = activity_counter(activity, index, scratch->data);
             buf_clear(scratch);
         }
-        if (count != nullptr) {
+        if (pending && count != nullptr) {
+            if (call_block(&doc, theme, scratch) && scratch->length) {
+                snprintf(activity->pending, sizeof activity->pending, "%s", scratch->data);
+            } else {
+                snprintf(activity->pending, sizeof activity->pending, "tool");
+            }
+            activity->group = (ToolGroup){index, index + 1};
+        } else if (count != nullptr) {
             // The UI walks the transcript backwards.
             if (activity->group.end == 0) {
                 activity->group.end = index + 1;
@@ -2129,6 +2148,7 @@ static bool layout_content(const Block *block, const Theme *theme, Writer writer
     case BLOCK_NOTICE: {
         Style notice = style_of(theme->muted, 0);
         if (block->kind == BLOCK_TOOL_SUMMARY) {
+            writer.max_rows = 1;
             notice.fg = theme_color(theme->tool_summary, theme->muted);
         }
         glyph_gutter(theme_text(theme, theme->glyph_notice), first, rest, sizeof first);
@@ -2173,6 +2193,16 @@ static bool padding_rows(Rows *rows, const Writer *writer, int count)
 
 bool transcript_layout(const Block *block, const Theme *theme, Rows *rows)
 {
+    // A whitespace-only delta must not reserve a paragraph and its gaps.
+    if (block->kind == BLOCK_ANSWER || block->kind == BLOCK_REASONING) {
+        size_t i = 0;
+        while (i < block->length && strchr(" \t\r\n", block->text[i])) {
+            i++;
+        }
+        if (i == block->length) {
+            return true;
+        }
+    }
     Writer writer;
     writer_init(&writer, rows, theme);
     int padding = 0;
@@ -2238,6 +2268,26 @@ int rows_put_text(Rows *rows, int row_index, int column, const char *text, Style
     return column;
 }
 
+// The column of the character nearest the centre, or -1 in a blank row: the
+// glint follows it down the picture's stem, slants included.
+static int stem_column(const char *text, int centre)
+{
+    size_t length = strlen(text);
+    size_t position = 0;
+    int column = 0;
+    int nearest = -1;
+    while (position < length) {
+        uint32_t codepoint = 0;
+        position += utf8_decode(text + position, length - position, &codepoint);
+        // Columns only grow, so one past the centre must beat the last before it.
+        if (codepoint != ' ' && (nearest < 0 || column - centre < centre - nearest)) {
+            nearest = column;
+        }
+        column += codepoint_width(codepoint);
+    }
+    return nearest;
+}
+
 bool transcript_welcome(const Theme *theme, const char *const *picture, int picture_rows, const char *title,
                         const char *const *lines, int line_count, WelcomeFrame frame, Rows *rows)
 {
@@ -2280,6 +2330,10 @@ bool transcript_welcome(const Theme *theme, const char *const *picture, int pict
     int left = theme->margin;
     // The words go beside the picture if they fit, else below it.
     int gap = 3;
+    // A captionless picture is centred on its own, without a trailing gutter.
+    if (widest_text == 0) {
+        gap = 0;
+    }
     if (widget != nullptr) {
         for (size_t i = 0; i < widget->size_count; i++) {
             int w = widget->sizes[i].columns;
@@ -2346,15 +2400,23 @@ bool transcript_welcome(const Theme *theme, const char *const *picture, int pict
             .rows = picture_rows,
             .theme = theme,
             .now_ms = frame.now_ms,
+            .elapsed_ms = frame.elapsed_ms,
             .collapse = frame.collapse,
         };
         widget->draw(&canvas);
-        if (frame.interval_ms != nullptr) {
+        if (frame.interval_ms != nullptr && (!widget->duration_ms || frame.elapsed_ms < widget->duration_ms)) {
             *frame.interval_ms = widget->interval_ms;
         }
     } else {
         for (int i = 0; i < picture_rows; i++) {
             rows_put_text(rows, first + i, left, picture[i], art);
+        }
+        if (frame.glint_row > 0 && frame.glint_row <= picture_rows) {
+            int row = frame.glint_row - 1;
+            int column = stem_column(picture[row], picture_width / 2);
+            if (column >= 0 && left + column < rows->width) {
+                rows_at(rows, first + row)[left + column].style.fg = theme->glint;
+            }
         }
     }
     if (frame.collapse >= 250) {

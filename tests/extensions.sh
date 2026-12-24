@@ -112,6 +112,15 @@ int main(int argc, char **argv)
         assert(!strcmp(chat_tools(&chat)->data, chat.tools_json.data));
         assert(tool_run("read_note", "{}", 2, chat.cwd.data, chat.id, chat_tools(&chat)->data, &out, &attach, nullptr));
         assert(strstr(out.data, "not available"));
+        assert(!strstr(chat_tools(&chat)->data, "\"name\":\"restart\""));
+        chat.can_restart = true;
+        assert(extensions_prompt(&chat, "+", &out));
+        assert(strstr(chat_tools(&chat)->data, "\"name\":\"restart\""));
+        assert(strstr(chat_tools(&chat)->data, "read_note"));
+        assert(!strstr(chat.tools_json.data, "\"name\":\"restart\""));
+        chat.can_restart = false;
+        assert(extensions_prompt(&chat, "-", &out));
+        assert(!strcmp(chat_tools(&chat)->data, chat.tools_json.data));
         puts(chat.id);
     } else {
         assert(chat_open(&chat, argv[1]));

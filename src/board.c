@@ -76,9 +76,14 @@ static void select_visible(Board *board)
 
 void board_read(Board *board)
 {
+    int selected_section = -1;
     char selected_id[32];
     selected_id[0] = '\0';
     if (board->selected < board->count) {
+        int group = section(board, board->selected);
+        if (folded(board, group)) {
+            selected_section = group;
+        }
         snprintf(selected_id, sizeof selected_id, "%s", board->chats[board->selected].id);
     }
     size_t count = 0;
@@ -109,6 +114,11 @@ void board_read(Board *board)
     board->count = count;
     board->selected = 0;
     for (size_t i = 0; i < count; i++) {
+        // A folded heading belongs to the section, not its changing first chat.
+        if (section(board, i) == selected_section) {
+            board->selected = i;
+            break;
+        }
         if (strcmp(board->chats[i].id, selected_id) == 0) {
             board->selected = i;
         }
@@ -258,7 +268,7 @@ typedef struct {
     size_t index;
 } BoardRow;
 
-void board_draw(const Board *board, Screen *screen, const Theme *theme)
+void board_draw(Board *board, Screen *screen, const Theme *theme)
 {
     Style base = {color_default, theme->background, 0};
     screen_clear(screen, base);
@@ -323,12 +333,28 @@ void board_draw(const Board *board, Screen *screen, const Theme *theme)
     // The rows: a heading over each group, a gap between groups.
     BoardRow rows[max_board_chats + 4 + 3 * 2];
     int counts[4] = {0};
+    int working = 0, unread = 0, failed = 0;
     for (size_t i = 0; i < board->count; i++) {
         if (matches(board, i)) {
             counts[section(board, i)]++;
+            switch (board->states[i]) {
+            case CHAT_WORKING: working++; break;
+            case CHAT_NEW: unread++; break;
+            case CHAT_FAILED: failed++; break;
+            case CHAT_IDLE: break;
+            }
         }
     }
-    const char *headings[] = {"★ Starred", "Working", "New", "Saved"};
+    // Include starred and folded chats, even when their marks are offscreen.
+    if (!label && (working || unread || failed)) {
+        char summary[96];
+        snprintf(summary, sizeof summary, "%d working   %d new   %d failed", working, unread, failed);
+        int start = right - text_width(summary, strlen(summary));
+        if (start >= left + 8) {
+            screen_text(screen, 1, start, right, summary, strlen(summary), muted);
+        }
+    }
+    const char *headings[] = {"★ Starred", "Working", "Inbox", "Saved"};
     size_t row_count = 0;
     size_t selected_row = 0;
     int last_rank = -1;
@@ -363,11 +389,29 @@ void board_draw(const Board *board, Screen *screen, const Theme *theme)
     if (visible < 1) {
         visible = 1;
     }
-    // Scroll so the chosen chat is in view.
-    size_t first = 0;
-    if (selected_row >= (size_t)visible) {
+    // On refresh, follow the selected chat without moving the cursor. On
+    // navigation, scroll only when the cursor would leave the viewport.
+    const char *id = board->chats[board->selected].id;
+    size_t first = board->first_row;
+    if (id[0] && strcmp(id, board->cursor_id) == 0) {
+        first = 0;
+        if (selected_row > board->cursor_row) {
+            first = selected_row - board->cursor_row;
+        }
+    }
+    if (first > selected_row) {
+        first = selected_row;
+    } else if (selected_row >= first + (size_t)visible) {
         first = selected_row - (size_t)visible + 1;
     }
+    if (row_count <= (size_t)visible) {
+        first = 0;
+    } else if (first + (size_t)visible > row_count) {
+        first = row_count - (size_t)visible;
+    }
+    board->first_row = first;
+    board->cursor_row = selected_row - first;
+    snprintf(board->cursor_id, sizeof board->cursor_id, "%s", id);
     long long now_ms = monotonic_ms();
     long long now_s = wall_time_s();
     for (size_t r = first; r < row_count && (int)(r - first) < visible; r++) {

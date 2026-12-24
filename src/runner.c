@@ -3,6 +3,7 @@
 #include "agent.h"
 #include "chat.h"
 #include "events.h"
+#include "extensions.h"
 #include "json.h"
 #include "tools.h"
 #include "util.h"
@@ -267,6 +268,9 @@ static bool encode_work(const Work *work, const char *token, Buf *line)
     switch (work->kind) {
     case WORK_PROMPT:
         break;
+    case WORK_EXTENSION:
+        kind = "extension";
+        break;
     case WORK_COMPACT:
         kind = "compact";
         break;
@@ -452,6 +456,8 @@ static bool decode_work(const char *line, size_t length, QueuedWork *work)
         work->kind = WORK_STEER;
     } else if (json_string_is(&doc, kind, "compact")) {
         work->kind = WORK_COMPACT;
+    } else if (json_string_is(&doc, kind, "extension")) {
+        work->kind = WORK_EXTENSION;
     } else {
         ok = false;
     }
@@ -516,47 +522,83 @@ static bool claim_work(const char *id, int *runner_fd, QueuedWork *work)
     return ok;
 }
 
-// Between requests, take steering only. Keep other lines in queue order.
-bool runner_take_steering(const char *id, Buf *out)
+// Readers see an atomic snapshot. Both consumers use the same queue lock:
+// the worker takes all steering, or the editor gets one exact token first.
+typedef enum { STEER_PREVIEW, STEER_RECALL, STEER_TAKE } SteeringAction;
+
+static bool steering_queue(const char *id, SteeringAction action, const char *token, Buf *out, Buf *latest)
 {
     buf_clear(out);
     char path[4200];
     if (!chat_side_path(id, ".queue", path, sizeof path)) {
         return false;
     }
-    int fd = lock_queue(id);
-    if (fd < 0) {
-        return false;
+    int fd = -1;
+    if (action != STEER_PREVIEW) {
+        fd = lock_queue(id);
+        if (fd < 0) return false;
     }
     Buf all;
     buf_init(&all, max_queue_bytes);
-    bool ok = load_queue(path, &all);
+    bool ok;
+    if (action == STEER_PREVIEW) {
+        ok = read_file(path, &all, max_queue_bytes);
+    } else {
+        ok = load_queue(path, &all);
+    }
     size_t rest = 0;
     size_t pos = 0;
     while (ok && pos < all.length) {
         const char *line = all.data + pos;
         size_t length = buf_line_end(&all, pos) - pos;
+        if (pos + length == all.length) break;
         JsonDoc doc;
         if (!json_parse(line, length, &doc)) {
             ok = false;
             break;
         }
-        if (json_string_is(&doc, json_get(&doc, 0, "kind"), "steer")) {
+        bool match = json_string_is(&doc, json_get(&doc, 0, "kind"), "steer");
+        if (match && action == STEER_RECALL) {
+            match = json_string_is(&doc, json_get(&doc, 0, "token"), token);
+        }
+        if (match) {
             ok = (out->length == 0 || buf_append_str(out, "\n\n")) &&
                  json_string_value(&doc, json_get(&doc, 0, "text"), out);
-        } else {
+            if (action == STEER_PREVIEW) {
+                buf_clear(latest);
+                ok = ok && json_string_value(&doc, json_get(&doc, 0, "token"), latest);
+            }
+        } else if (action != STEER_PREVIEW) {
             memmove(all.data + rest, line, length + 1);
             rest += length + 1;
         }
         json_free(&doc);
         pos += length + 1;
     }
-    if (ok && rest != all.length) {
+    if (action == STEER_RECALL && !out->length) ok = false;
+    if (ok && action != STEER_PREVIEW && rest != all.length) {
         ok = write_file_atomic(path, all.data, rest, 0600);
     }
     buf_free(&all);
-    close(fd);
+    if (fd >= 0) close(fd);
+    if (!ok) buf_clear(out);
     return ok;
+}
+
+bool runner_pending_steering(const char *id, Buf *text, Buf *latest)
+{
+    buf_clear(latest);
+    return steering_queue(id, STEER_PREVIEW, nullptr, text, latest);
+}
+
+bool runner_recall_steering(const char *id, const char *token, Buf *text)
+{
+    return token[0] && steering_queue(id, STEER_RECALL, token, text, nullptr);
+}
+
+bool runner_take_steering(const char *id, Buf *out)
+{
+    return steering_queue(id, STEER_TAKE, nullptr, out, nullptr);
 }
 
 // The queue lock serializes the two possible decisions. A token, not a
@@ -637,10 +679,16 @@ static int do_work(const char *id, const QueuedWork *work, int stage_fd)
         return 1;
     }
     chat.stage_fd = stage_fd;
+    // Only runner_submit from an idle editor supplies a staging descriptor.
+    chat.can_restart = stage_fd >= 0 && !chat.temporary;
     Publication publication = {&chat, work->token};
     char events_path[4200];
     Events events;
-    bool ok = chat_drop_torn_tail(&chat) && chat_set_settings(&chat, work->model.data, work->effort.data) &&
+    // A notification addressed to an existing chat inherits *its* settings
+    // at delivery time. Never overwrite a model change made while queued.
+    bool inherit = work->kind == WORK_EXTENSION && !work->model.length && !work->effort.length;
+    bool ok = chat_drop_torn_tail(&chat) &&
+              (inherit || chat_set_settings(&chat, work->model.data, work->effort.data)) &&
               chat_side_path(id, ".events", events_path, sizeof events_path) &&
               events_init_file(&events, events_path);
     if (ok) {
@@ -654,9 +702,16 @@ static int do_work(const char *id, const QueuedWork *work, int stage_fd)
         case WORK_STEER:
             ok = agent_run(&chat, work->text.data, work->image_list, work->image_count, &events);
             break;
+        case WORK_EXTENSION:
+            ok = !work->image_count && agent_close_calls(&chat) && extensions_work(&chat, work->text.data, &events);
+            break;
         case WORK_COMPACT:
             ok = agent_compact(&chat, work->text.data, &events);
             break;
+        }
+        if (ok && chat.restart_requested) {
+            Event request = event_make(EVENT_RESTART);
+            ok = events_emit(&events, &request);
         }
         events_close(&events);
     }

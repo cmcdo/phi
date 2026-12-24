@@ -60,6 +60,18 @@ callback, see the [agent guide](agent.md). Choose only what you need:
   dispatch share that selection until the next prompt. Check revocable permissions
   again in `run`; a command may change them during a turn.
 - `.command` and `.command_run` add a slash command for the user.
+- For a text conversation mode, set `.command`, `.mode_command` and `.mode_run`
+  instead of `.command_run`. The UI commits `ExtensionMode` on success. A
+  nonempty label routes subsequent editor submissions from this window until
+  the command clears it, the chat changes or the window exits. `.mode_complete`
+  can adjust end-of-input completions; `.mode_validate` can reject submissions
+  without losing the draft. No attachments. Each submission queues a separate
+  worker turn with the one-line state captured at send time. `.mode_run` owns
+  persistence and events instead of the agent loop (no steering, retraction,
+  compaction, prompt or response hooks). It must revalidate the input; returning
+  false or removing the handler fails the turn, never sends it to another model.
+  `chat_append_tagged` and `chat_item_tag` can identify a mode's committed
+  messages without changing the model item. Branches copy content but not tags.
 - `.prompt` adds context once the user message enters the worker’s context.
   It can run before a prompt is retracted; avoid irreversible side effects.
   `.response` observes
@@ -72,6 +84,10 @@ callback, see the [agent guide](agent.md). Choose only what you need:
   Set `.local_context_window` in tokens to enable automatic compaction;
   leave it zero if the server limit is unknown.
 - `.widget` draws a [theme widget](#theme-widgets).
+- `.style_row` decorates visible transcript rows after layout, before selection
+  and overlays. Only change `cells[i].style`, not characters or widths. Cells
+  are borrowed for the call; keep it fast and free of I/O. Wrapped lines are
+  separate rows. This also runs in offline previews.
 
 ## Building and disabling
 
@@ -92,7 +108,7 @@ extension. Keep request construction, transport and TLS in core.
 ## Theme widgets
 
 Set `.widget` to an `ExtensionWidget` and select it by folder name with
-`welcome.renderer NAME` (`art` is reserved for built-in pictures). See
+`welcome.renderer NAME` (`art` and `inscription` are reserved). See
 [the widget types](../src/extensions.h) and [theme settings](themes.md#the-welcome).
 The welcome picture is the first placement. No terminal writes, event loop
 or model tools are needed.
@@ -103,5 +119,7 @@ thread and in offline previews. It can run more than once per frame: keep
 it fast, deterministic and free of I/O. Draw into the blank rectangle only;
 row `y` starts at `frame->cells + y * frame->stride` and has `frame->columns`
 cells. Don't retain pointers. Use `frame->theme` for colours, `now_ms` for
-motion and `collapse` (0–1000) for an optional in-place exit. Set `interval_ms`
+monotonic time, `elapsed_ms` for time since the welcome opened and `collapse` (0–1000) for an optional in-place exit. Set `interval_ms`
 to zero for a static widget; a positive interval requests redraws while visible.
+For a one-shot animation, set `duration_ms` to stop requesting redraws after
+the final frame. Keep drawing that frame on later resizes.

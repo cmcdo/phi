@@ -8,7 +8,6 @@
 typedef struct {
     int view_rows;
     int menu_bottom;
-    int notice_row;
 } Composer;
 
 uint32_t mode_colour(const Editor *editor, const Theme *theme);

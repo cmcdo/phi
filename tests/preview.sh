@@ -7,11 +7,34 @@ trap 'rm -rf "$work"' EXIT
 export HOME="$work" XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache"
 cd "$work"
 preview() { "$root/phi" preview "$@" >/dev/null; }
-for scene in conversation tools board stream welcome editor; do
+for scene in conversation tools command board stream steering summary welcome editor; do
     preview --scene "$scene" --size 80x24 --output "$scene.png"
     # PNG signature and 800 x 480 IHDR, without requiring an image tool.
     test "$(od -An -tx1 -N24 "$scene.png" | tr -d ' \n')" = 89504e470d0a1a0a0000000d4948445200000320000001e0
 done
+# A tool and the next response file must not replace or restart the summary.
+for ms in 360 1500 1502; do
+    preview --theme phi --scene summary --size 80x24 --time "$ms" --output "summary-$ms.png"
+done
+if cmp -s summary-360.png summary.png; then exit 1; fi
+cmp summary-1500.png summary-1502.png
+# Short turns leave no duration. Fading is opt-in.
+preview --theme phi --scene done --time 0 --output permanent.png
+preview --theme phi --scene done --time 60000 --output later.png
+cmp permanent.png later.png
+printf 'done.fade on\n' > fade
+for ms in 0 2999 3200 3400 5000; do
+    preview --theme-file fade --scene done --size 80x24 --time "$ms" --output "done-$ms.png"
+done
+cmp done-0.png done-2999.png
+if cmp -s done-0.png done-3200.png || cmp -s done-3200.png done-3400.png; then exit 1; fi
+cmp done-3400.png done-5000.png
+# The logo dissolves behind the live turn and has gone by 180 ms.
+for ms in 0 90 180; do
+    preview --theme phi --scene departure --size 90x26 --time "$ms" --output "exit-$ms.png"
+done
+if cmp -s exit-0.png exit-90.png || cmp -s exit-90.png exit-180.png; then exit 1; fi
+preview --theme phi --scene departure --size 1x1 --time 90 --output tiny-exit.png
 test ! -e "$XDG_STATE_HOME"
 preview --size 80x24
 cmp preview.png conversation.png
@@ -90,6 +113,17 @@ if cmp -s preview.png saved.png; then exit 1; fi
 if preview --chat preview --output state/phi2/chats/preview.jsonl 2>/dev/null; then exit 1; fi
 cmp state/phi2/chats/preview.jsonl "$root/tests/preview/conversation.jsonl"
 test "$(find state -type f | wc -l)" -eq 1
+# Compare against no run at all: short turns must leave no blank row either.
+for end in none 59999 60000; do
+    if test "$end" = none; then
+        sed '$d' "$root/tests/preview/conversation.jsonl"
+    else
+        sed "s/1800000012000/$((1800000000000 + end))/" "$root/tests/preview/conversation.jsonl"
+    fi > state/phi2/chats/preview.jsonl
+    preview --theme phi --chat preview --size 80x24 --output "limit-$end.png"
+done
+cmp limit-none.png limit-59999.png
+if cmp -s limit-none.png limit-60000.png; then exit 1; fi
 for bad in '--size 0x8' '--size 80x24z' '--scene bad' '--time -1' '--chat ../bad' '--theme missing'; do
     if preview $bad 2>/dev/null; then exit 1; fi
 done

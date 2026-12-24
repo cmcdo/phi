@@ -4,16 +4,4 @@
 /.cache/
 /preview.png
 __pycache__/
-
-# Personal extensions and local theme drafts aren't part of core Phi.
 /extensions/
-/docs/themes/
-/dusk
-
-# Local development files.
-/PLAN.md
-/compile_flags.txt
-/docs/benchmarks.md
-/docs/upgrading.md
-/docs/engineering-review.md
-/docs/extensions-chat.md

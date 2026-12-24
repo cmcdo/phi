@@ -18,7 +18,6 @@ void screen_init(Screen *screen)
     screen->cursor_row = 0;
     screen->cursor_column = 0;
     screen->cursor_shape = CURSOR_HIDDEN;
-    screen->refresh_band = 0;
 }
 
 void screen_free(Screen *screen)
@@ -31,23 +30,8 @@ void screen_free(Screen *screen)
 
 void screen_invalidate(Screen *screen)
 {
-    screen->refresh_band = 0;
     size_t count = (size_t)screen->rows * (size_t)screen->columns;
     for (size_t i = 0; i < count; i++) {
-        screen->front[i] = unknown_cell;
-    }
-}
-
-void screen_refresh_animation(Screen *screen)
-{
-    // Soot/Sprig can retain a patch's entire style and glyph tables for
-    // one untouched cell. Bound their lifetime without a full-frame spike.
-    constexpr unsigned bands = 6;
-    size_t rows = (size_t)screen->rows;
-    size_t first = rows * screen->refresh_band / bands;
-    size_t end = rows * (screen->refresh_band + 1) / bands;
-    screen->refresh_band = (screen->refresh_band + 1) % bands;
-    for (size_t i = first * screen->columns; i < end * screen->columns; i++) {
         screen->front[i] = unknown_cell;
     }
 }
@@ -288,15 +272,15 @@ static bool same_cell(const Cell *a, const Cell *b)
 
 // base is 38 for the foreground and 48 for the background; one more (39,
 // 49) selects the terminal's own colour.
-static bool append_color(Buf *out, uint32_t color, int base)
+static bool append_color(Buf *out, uint32_t color, int base, const char *prefix)
 {
     if (color == color_default) {
-        return buf_appendf(out, ";%d", base + 1);
+        return buf_appendf(out, "%s%d", prefix, base + 1);
     }
     if ((color & 0xffffff00u) == color_indexed) {
-        return buf_appendf(out, ";%d;5;%u", base, color & 255u);
+        return buf_appendf(out, "%s%d;5;%u", prefix, base, color & 255u);
     }
-    return buf_appendf(out, ";%d;2;%u;%u;%u", base, (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+    return buf_appendf(out, "%s%d;2;%u;%u;%u", prefix, base, (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
 }
 
 static bool append_style(Buf *out, Style style)
@@ -317,7 +301,7 @@ static bool append_style(Buf *out, Style style)
     if (ok && (style.flags & STYLE_REVERSE) != 0) {
         ok = buf_append_str(out, ";7");
     }
-    ok = ok && append_color(out, style.fg, 38) && append_color(out, style.bg, 48) && buf_append_str(out, "m");
+    ok = ok && append_color(out, style.fg, 38, ";") && append_color(out, style.bg, 48, ";") && buf_append_str(out, "m");
     return ok;
 }
 
@@ -385,12 +369,31 @@ bool screen_render(Screen *screen, Buf *out)
         }
         ok = buf_appendf(out, "\x1b[%d;%dH", row + 1, first + 1);
         for (int column = first; ok && column <= last; column++) {
+            // Skip untouched islands between changing cells. Never resume
+            // on the trailing half of a wide glyph.
+            if (column > first && same_cell(&back[column], &front[column])) {
+                int next = column + 1;
+                while (next < last && same_cell(&back[next], &front[next])) {
+                    next++;
+                }
+                if (next - column >= 4 && back[next].width && front[next].width) {
+                    ok = buf_appendf(out, "\x1b[%d;%dH", row + 1, next + 1);
+                    if (!ok) break;
+                    column = next;
+                }
+            }
             Cell *cell = &back[column];
             front[column] = *cell;
             if (cell->width == 0) {
                 continue;
             }
-            if (!style_known || !same_style(current, cell->style)) {
+            if (style_known && current.bg == cell->style.bg && current.flags == cell->style.flags &&
+                current.fg != cell->style.fg) {
+                // SGR 22 etc. are unnecessary for a foreground-only change.
+                ok = buf_append_str(out, "\x1b[") && append_color(out, cell->style.fg, 38, "") &&
+                     buf_append_str(out, "m");
+                current = cell->style;
+            } else if (!style_known || !same_style(current, cell->style)) {
                 ok = append_style(out, cell->style);
                 current = cell->style;
                 style_known = true;

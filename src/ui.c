@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,6 +45,8 @@ constexpr size_t max_pipe_line_bytes = 128 * 1024 * 1024;
 constexpr size_t max_stream_bytes = 64 * 1024 * 1024;
 // Frames of the welcome's transition and slide come this often.
 constexpr long long transition_frame_ms = 16;
+constexpr long long done_hold_ms = 3000;
+constexpr long long done_fade_ms = 400;
 // How long the welcome takes to slide from the middle to its place.
 constexpr long long welcome_slide_ms = 350;
 
@@ -60,6 +63,7 @@ typedef struct {
     bool working;
     // The last work sent from here, until its run record appears.
     char sent_token[32];
+    char restart_token[32];
     bool stranded;
     // When the work in hand began, on the monotonic clock.
     long long started_ms;
@@ -92,6 +96,8 @@ typedef struct {
     Board board;
     Shell shell;
     ExtensionView extensions;
+    const Extension *mode_owner;
+    ExtensionMode mode;
     // Changes in the chats folder.
     int watch_fd;
     char model[256];
@@ -105,11 +111,11 @@ typedef struct {
     // The welcome showed at the last frame, so its picture moves.
     bool welcome_drawn;
     int widget_interval_ms;
-    bool widget_animating;
     // Nothing else showed with it: it is centred on the screen.
     bool welcome_alone;
     bool welcome_was_alone;
     // When it began to slide from the middle to its place, or 0.
+    long long welcome_open_ms;
     long long welcome_slide_ms;
     // Its rows in collected: from welcome_first_row to the end.
     int welcome_first_row;
@@ -133,6 +139,13 @@ typedef struct {
         char images[max_prompt_images][4096];
         size_t image_count;
     } submitted;
+    // The queue is replaced by rename. Only decode it when it changes.
+    struct {
+        Buf text;
+        Buf latest;
+        ino_t inode;
+        struct timespec changed;
+    } steering;
     Bindings bindings;
     Key chord[max_chord];
     size_t chord_length;
@@ -149,6 +162,8 @@ typedef struct {
     // /restart's `make` (pid -1 when none), its output so far, and when it
     // started, for the spinner.
     pid_t build_pid;
+    // Nonempty only for a model-requested build. Recheck before handoff.
+    char restart_chat[32];
     int build_fd;
     Buf build_output;
     bool build_cut;
@@ -161,6 +176,10 @@ typedef struct {
     Buf stream_reasoning;
     Buf running_tool;
     long long tool_started_ms;
+    char fragment[4 * max_dimension + 1];
+    size_t fragment_line;
+    long long fragment_started_ms;
+    long long fragment_wait_ms;
     long long input_tokens;
     long long cached_tokens;
 
@@ -177,8 +196,10 @@ typedef struct {
     int view_top;
     int view_rows;
     bool selecting_rows;
-    char copy_notice[64];
-    long long copy_until_ms;
+    char confirmation[512];
+    long long confirmation_until_ms;
+    bool done_pending;
+    long long done_until_ms;
     int select_from;
     int select_to;
     int drag_direction;
@@ -250,6 +271,13 @@ static void add_notice_str(Ui *ui, BlockKind kind, const char *text)
     add_notice(ui, kind, text, strlen(text));
 }
 
+// One short-lived footer message. Replacing it never moves the transcript.
+static void confirm(Ui *ui, const char *message)
+{
+    snprintf(ui->confirmation, sizeof ui->confirmation, "%s", message);
+    ui->confirmation_until_ms = monotonic_ms() + 1800;
+}
+
 // Error lines read from a stderr pipe, without the "phi: " prefix.
 static void add_error_line(void *ui, const char *line, size_t length)
 {
@@ -315,6 +343,28 @@ static void refresh_chat(Ui *ui)
     }
 }
 
+// One turn can span many response streams and tool calls. Cache the latest
+// nonempty summary separately; only a new line restarts its reveal.
+static void update_fragment(Ui *ui, long long now_ms)
+{
+    const Buf *buf = &ui->stream_reasoning;
+    char line[4 * max_dimension + 1];
+    fragment_summary(line, max_dimension, buf->data, buf->length);
+    if (!line[0]) return;
+    size_t start = buf->length;
+    while (start && (unsigned char)buf->data[start - 1] <= ' ') start--;
+    while (start && buf->data[start - 1] != '\n' && buf->data[start - 1] != '\r') start--;
+    if (!ui->fragment[0] || ui->fragment_line != start) {
+        ui->fragment_wait_ms = 0;
+        if (!ui->fragment[0] && now_ms > ui->fragment_started_ms) {
+            ui->fragment_wait_ms = now_ms - ui->fragment_started_ms;
+        }
+        ui->fragment_started_ms = now_ms;
+    }
+    ui->fragment_line = start;
+    strcpy(ui->fragment, line);
+}
+
 static void on_event_line(Ui *ui, const char *line, size_t length)
 {
     Event event;
@@ -328,6 +378,9 @@ static void on_event_line(Ui *ui, const char *line, size_t length)
         break;
     case EVENT_REASONING:
         kept = buf_append(&ui->stream_reasoning, event.text, event.text_length);
+        if (kept && ui->theme.spinner_fragments && ui->theme.spinner_summaries) {
+            update_fragment(ui, monotonic_ms());
+        }
         break;
     case EVENT_REASONING_BREAK:
         if (ui->stream_reasoning.length > 0) {
@@ -339,6 +392,7 @@ static void on_event_line(Ui *ui, const char *line, size_t length)
         ui->turn.compacting = false;
         buf_clear(&ui->stream_text);
         buf_clear(&ui->stream_reasoning);
+        ui->fragment_line = SIZE_MAX;
         if (event.completed) {
             ui->input_tokens = event.input_tokens;
             ui->cached_tokens = event.cached_tokens;
@@ -356,6 +410,11 @@ static void on_event_line(Ui *ui, const char *line, size_t length)
         break;
     case EVENT_NOTICE:
         add_notice(ui, BLOCK_NOTICE, event.text, event.text_length);
+        break;
+    case EVENT_RESTART:
+        if (event.token[0] && !strcmp(event.token, ui->turn.sent_token)) {
+            snprintf(ui->turn.restart_token, sizeof ui->turn.restart_token, "%s", event.token);
+        }
         break;
     case EVENT_COMPACTING:
         refresh_chat(ui);
@@ -380,12 +439,19 @@ static bool turn_running(const Ui *ui)
 }
 
 // Lets go of what the work in hand was doing; the next events start afresh.
-static void clear_live(Ui *ui)
+static void clear_response(Ui *ui)
 {
     buf_clear(&ui->stream_text);
     buf_clear(&ui->stream_reasoning);
     buf_clear(&ui->running_tool);
+    ui->fragment_line = SIZE_MAX;
     ui->turn.compacting = false;
+}
+
+static void clear_live(Ui *ui)
+{
+    clear_response(ui);
+    ui->fragment[0] = '\0';
 }
 
 // Follows the events of the chat shown (none without a chat).
@@ -416,14 +482,19 @@ static void read_events(Ui *ui)
             return;
         }
         if (restarted) {
-            clear_live(ui);
+            clear_response(ui);
         }
     }
 }
 
 static void begin_turn(Ui *ui, long long started_ms)
 {
+    ui->done_pending = false;
+    ui->done_until_ms = 0;
     ui->turn.started_ms = started_ms;
+    ui->fragment_started_ms = started_ms;
+    ui->fragment_wait_ms = 0;
+    ui->fragment[0] = '\0';
     ui->turn.stops_sent = 0;
     ui->turn.first_word = 0;
     if (ui->theme.spinner_words.count > 0) {
@@ -446,6 +517,45 @@ static const RunRecord *find_run(const Chat *chat, const char *token)
         }
     }
     return nullptr;
+}
+
+static void restart(Ui *ui);
+
+static bool allow_agent_restart(Ui *ui, const char *id)
+{
+    if (!ui->has_chat || strcmp(id, ui->chat.id) || ui->temporary || ui->chat.temporary ||
+        ui->editor.text.length || ui->image_count || ui->shell.session || ui->board.open || ui->extensions.open ||
+        ui->selecting_rows || ui->chord_length || ui->keys.in_paste || runner_has_queued(id)) {
+        add_notice_str(ui, BLOCK_NOTICE, "automatic restart skipped to keep your session intact; use /restart when ready");
+        return false;
+    }
+    return true;
+}
+
+static void clear_steering(Ui *ui)
+{
+    buf_clear(&ui->steering.text);
+    buf_clear(&ui->steering.latest);
+    ui->steering.inode = 0;
+}
+
+static void refresh_steering(Ui *ui)
+{
+    char path[4200];
+    struct stat info;
+    if (!chat_side_path(ui->chat.id, ".queue", path, sizeof path) || stat(path, &info) != 0 || !info.st_size) {
+        clear_steering(ui);
+        return;
+    }
+    if (ui->steering.inode == info.st_ino && ui->steering.changed.tv_sec == info.st_ctim.tv_sec &&
+        ui->steering.changed.tv_nsec == info.st_ctim.tv_nsec) {
+        return;
+    }
+    ui->steering.inode = info.st_ino;
+    ui->steering.changed = info.st_ctim;
+    if (!runner_pending_steering(ui->chat.id, &ui->steering.text, &ui->steering.latest)) {
+        buf_clear(&ui->steering.latest);
+    }
 }
 
 // Reads what the runner has done since the last look: the chat, whether
@@ -484,10 +594,26 @@ static void watch_runner(Ui *ui)
         ui->turn.stranded = false;
     }
     if (ui->turn.sent_token[0] != '\0') {
-        bool ended = find_run(&ui->chat, ui->turn.sent_token) != nullptr;
+        const RunRecord *run = find_run(&ui->chat, ui->turn.sent_token);
+        bool ended = run != nullptr;
+        bool done = ended && run->outcome == RUN_DONE;
         bool lost = !ended && !state.working;
+        if (done && !working) {
+            // A fast final response can finish between two passes of the UI.
+            read_events(ui);
+            clear_live(ui);
+        }
         if (ended || lost) {
+            bool requested = done && !strcmp(ui->turn.restart_token, ui->turn.sent_token) &&
+                             (!working || !strcmp(state.token, ui->turn.sent_token));
             ui->turn.sent_token[0] = '\0';
+            ui->turn.restart_token[0] = '\0';
+            if (requested && ui->build_pid < 0 && allow_agent_restart(ui, ui->chat.id)) {
+                restart(ui);
+                if (ui->build_pid > 0) {
+                    snprintf(ui->restart_chat, sizeof ui->restart_chat, "%s", ui->chat.id);
+                }
+            }
         }
         if (lost && !ui->turn.stranded) {
             add_notice_str(ui, BLOCK_ERROR, "runner stopped without a result");
@@ -500,6 +626,12 @@ static void watch_runner(Ui *ui)
                                    find_run(&ui->chat, ui->submitted.token))) {
         forget_submission(ui);
     }
+    // Only newly observed completions get a timer, never saved history.
+    if (ui->theme.done_fade && ui->chat.run_count > runs) {
+        ui->done_pending = ui->chat.runs[ui->chat.run_count - 1].outcome == RUN_DONE;
+        ui->done_until_ms = 0;
+    }
+    refresh_steering(ui);
     bool changed = ui->chat.count != items || ui->chat.run_count != runs;
     if (changed && !chat_mark_seen(ui->chat.id, (long long)ui->chat.file_bytes)) {
         // Reported; the board will just call it new.
@@ -537,7 +669,27 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
         }
         image_count = ui->image_count;
     }
-    Work work = {kind, text, ui->model, ui->effort, images, image_count};
+    Buf payload;
+    buf_init(&payload, 64 * 1024 * 1024);
+    if (ui->mode_owner) {
+        const Extension *ext = ui->mode_owner;
+        if (!from_editor || image_count) {
+            add_notice_str(ui, BLOCK_ERROR, "This mode only accepts typed text. Leave the mode first.");
+            return false;
+        }
+        Buf error;
+        buf_init(&error, max_notice_bytes);
+        bool valid = !ext->mode_validate || ext->mode_validate(ui->mode.state, text, &error);
+        if (!valid) add_notice_str(ui, BLOCK_ERROR, error.data ? error.data : "Invalid message");
+        buf_free(&error);
+        if (!valid) return false;
+        if (!buf_appendf(&payload, "%s\n%s\n%s", ext->command.name, ui->mode.state, text)) {
+            buf_free(&payload);
+            return false;
+        }
+        kind = WORK_EXTENSION;
+    }
+    Work work = {kind, payload.data ? payload.data : text, ui->model, ui->effort, images, image_count};
     bool behind = turn_running(ui);
     char token[32];
     bool offered = false;
@@ -545,7 +697,9 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
     if (from_editor && !behind) {
         offer = &offered;
     }
-    if (!runner_submit(ui->chat.id, &work, token, sizeof token, offer)) {
+    bool sent = runner_submit(ui->chat.id, &work, token, sizeof token, offer);
+    buf_free(&payload);
+    if (!sent) {
         return false;
     }
     if (offered) {
@@ -560,11 +714,11 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
         snprintf(ui->submitted.token, sizeof ui->submitted.token, "%s", token);
     }
     // A correction consumed in the current turn shares its run record.
-    if (kind != WORK_STEER) {
+    if (kind != WORK_STEER && !(kind == WORK_EXTENSION && behind)) {
         snprintf(ui->turn.sent_token, sizeof ui->turn.sent_token, "%s", token);
     }
     if (kind == WORK_STEER) {
-        add_notice_str(ui, BLOCK_NOTICE, "steering at the next request");
+        refresh_steering(ui);
     } else if (behind) {
         add_notice_str(ui, BLOCK_NOTICE, "queued: it goes when the work in hand is done");
     } else {
@@ -607,7 +761,12 @@ static void stop_and_wait(const char *id)
 // Lets go of the chat shown. A temporary one is stopped and deleted.
 static void leave_chat(Ui *ui)
 {
+    ui->mode_owner = nullptr;
+    ui->mode = (ExtensionMode){};
     forget_submission(ui);
+    clear_steering(ui);
+    ui->done_pending = false;
+    ui->done_until_ms = 0;
     ui->expanded_count = 0;
     ui->image_count = 0;
     if (!ui->has_chat) {
@@ -623,10 +782,12 @@ static void leave_chat(Ui *ui)
     ui->turn.working = false;
     ui->turn.sent_token[0] = '\0';
     ui->turn.stranded = false;
+    ui->turn.restart_token[0] = '\0';
     ui->turn.stops_sent = 0;
     clear_live(ui);
     follow_events(ui);
     ui->notice_count = 0;
+    ui->confirmation_until_ms = 0;
     ui->input_tokens = 0;
     ui->cached_tokens = 0;
     ui->scroll = 0;
@@ -706,7 +867,7 @@ static const char help_keys[] =
     "Esc enters normal mode; there, Esc stops a turn.\n"
     "Ctrl-V in insert mode pastes text or an image path (Wayland, wl-paste).\n"
     "Click a summary or expanded title to toggle that group. Ctrl-O toggles all tools.\n"
-    "Enter while working steers the next request. /queue waits. @ completes paths.\n"
+    "Enter while working steers. Up on empty edits pending steering. /queue waits. @ completes paths.\n"
     "Drag to copy transcript text; /copy copies the last answer as Markdown.\n"
     "Ctrl-C stops a turn, or clears the prompt; Ctrl-D on an empty prompt quits.\n"
     "Normal mode: Ctrl-U / Ctrl-D scroll half a page, Ctrl-E / Ctrl-Y a line; PageUp / PageDown and the mouse wheel too.\n"
@@ -784,8 +945,8 @@ static void set_setting(Ui *ui, char *setting, size_t size, const char *value, c
 {
     char message[512];
     if (value[0] == '\0') {
-        snprintf(message, sizeof message, "%s is %s", what, setting);
-        add_notice_str(ui, BLOCK_NOTICE, message);
+        snprintf(message, sizeof message, "%s · %s", what, setting);
+        confirm(ui, message);
         return;
     }
     if (strlen(value) >= size) {
@@ -793,8 +954,8 @@ static void set_setting(Ui *ui, char *setting, size_t size, const char *value, c
         return;
     }
     snprintf(setting, size, "%s", value);
-    snprintf(message, sizeof message, "%s set to %s for the next turn", what, setting);
-    add_notice_str(ui, BLOCK_NOTICE, message);
+    snprintf(message, sizeof message, "%s · %s", what, setting);
+    confirm(ui, message);
     warn_unlisted(ui);
 }
 
@@ -805,6 +966,7 @@ static void welcome_again(Ui *ui)
     ui->welcome_slide_ms = 0;
     ui->welcome_was_alone = false;
     long long now_ms = monotonic_ms();
+    ui->welcome_open_ms = now_ms;
     mascot_start(&ui->mascot, &ui->theme, now_ms, (uint32_t)now_ms);
 }
 
@@ -842,6 +1004,8 @@ static void theme_command(Ui *ui, const char *name)
     }
     theme_free(&ui->theme);
     ui->theme = next;
+    ui->done_pending = false;
+    ui->done_until_ms = 0;
     forget_heights(ui);
     ui->expanded_count = 0;
     snprintf(ui->theme_name, sizeof ui->theme_name, "%s", name);
@@ -852,8 +1016,8 @@ static void theme_command(Ui *ui, const char *name)
     }
     screen_invalidate(&ui->screen);
     char message[128];
-    snprintf(message, sizeof message, "theme %s", name);
-    add_notice_str(ui, BLOCK_NOTICE, message);
+    snprintf(message, sizeof message, "theme · %s", name);
+    confirm(ui, message);
 }
 
 static void add_attachment(Ui *ui, const char *path, bool video)
@@ -898,7 +1062,7 @@ static void add_attachment(Ui *ui, const char *path, bool video)
 
 static void copy_to_clipboard(Ui *ui, const char *text, size_t length)
 {
-    ui->copy_until_ms = 0;
+    ui->confirmation_until_ms = 0;
     if (!clipboard_copy(text, length)) {
         add_notice_str(ui, BLOCK_ERROR, "could not copy with wl-copy");
         return;
@@ -913,8 +1077,9 @@ static void copy_to_clipboard(Ui *ui, const char *text, size_t length)
     if (chars == 1) {
         unit = "char";
     }
-    snprintf(ui->copy_notice, sizeof ui->copy_notice, " copied %zu %s to clipboard ", chars, unit);
-    ui->copy_until_ms = monotonic_ms() + 1800;
+    char message[64];
+    snprintf(message, sizeof message, "copied %zu %s", chars, unit);
+    confirm(ui, message);
 }
 
 static void copy_answer(Ui *ui)
@@ -1092,7 +1257,6 @@ static void extensions_key(Ui *ui, const Key *key)
 
 static void open_board(Ui *ui);
 static void close_board(Ui *ui);
-static void restart(Ui *ui);
 
 static void run_command(Ui *ui, char *text)
 {
@@ -1180,7 +1344,22 @@ static void run_command(Ui *ui, char *text)
             if (!ensure_chat(ui)) return;
             Buf notice;
             buf_init(&notice, 32 * 1024);
-            bool ok = ext->command_run(&ui->chat, argument, &notice);
+            bool ok;
+            if (ext->mode_command && ext->mode_run) {
+                ExtensionMode next = ui->mode;
+                if (ui->mode_owner && ui->mode_owner != ext) {
+                    ok = false;
+                    if (!buf_append_str(&notice, "Leave the current mode first.")) report("notice failed");
+                } else {
+                    ok = ext->mode_command(&ui->chat, argument, &next, &notice) && !strchr(next.state, '\n');
+                    if (ok) {
+                        ui->mode_owner = next.label[0] ? ext : nullptr;
+                        ui->mode = next;
+                    }
+                }
+            } else {
+                ok = ext->command_run(&ui->chat, argument, &notice);
+            }
             add_notice_str(ui, ok ? BLOCK_NOTICE : BLOCK_ERROR, notice.data ? notice.data : "Extension command failed");
             buf_free(&notice);
             return;
@@ -1252,7 +1431,34 @@ static void update_completion(Ui *ui)
         cwd = ui->chat.cwd.data;
     }
     complete(text, editor->text.length, editor->cursor, &ui->models, ui->model, cwd, &ui->completion);
+    if (ui->mode_owner && ui->mode_owner->mode_complete && editor->cursor == editor->text.length) {
+        ui->mode_owner->mode_complete(ui->mode.state, text, &ui->completion);
+    }
     ui->completion_selected = 0;
+}
+
+static bool can_edit_steering(const Ui *ui)
+{
+    return ui->steering.latest.length && !ui->editor.text.length && !ui->image_count &&
+           !ui->mode_owner && ui->editor.mode == MODE_INSERT;
+}
+
+static void edit_steering(Ui *ui)
+{
+    Buf draft;
+    buf_init(&draft, ui->editor.text.limit_bytes);
+    if (runner_recall_steering(ui->chat.id, ui->steering.latest.data, &draft)) {
+        editor_clear(&ui->editor);
+        buf_free(&ui->editor.text);
+        ui->editor.text = draft;
+        ui->editor.cursor = draft.length;
+        ui->scroll = 0;
+        update_completion(ui);
+    } else {
+        buf_free(&draft);
+        confirm(ui, "Steering could not be taken back");
+    }
+    refresh_steering(ui);
 }
 
 static bool undo_send(Ui *ui, const Key *key)
@@ -1265,7 +1471,8 @@ static bool undo_send(Ui *ui, const Key *key)
         return false;
     }
     // Reasoning summaries only count as visible output in themes showing them.
-    if (ui->theme.thinking && ui->stream_reasoning.length) {
+    if ((ui->theme.thinking || (ui->theme.spinner_fragments && ui->theme.spinner_summaries)) &&
+        ui->stream_reasoning.length) {
         return false;
     }
     if (!runner_retract(ui->chat.id, ui->submitted.token)) {
@@ -1629,6 +1836,10 @@ static bool dispatch_key(Ui *ui, const Key *key)
             return true;
         }
     }
+    if (key->kind == KEY_UP && can_edit_steering(ui) && !menu_open(ui)) {
+        edit_steering(ui);
+        return true;
+    }
     if (menu_open(ui) && menu_key(ui, key)) {
         return true;
     }
@@ -1919,7 +2130,7 @@ static bool collect_one(Ui *ui, const Block *block, ToolGroup group, bool *have_
 
 static bool collect_activity(Ui *ui, bool *have_after, BlockKind *after)
 {
-    char text[160];
+    char text[704];
     ToolGroup group = ui->activity.group;
     transcript_activity(&ui->activity, text, sizeof text);
     if (text[0] == '\0') {
@@ -1949,6 +2160,35 @@ static bool collect_notices_after(Ui *ui, size_t items, bool *have_after, BlockK
     return true;
 }
 
+// The same ruled duration can be a history row or a transient completion.
+static bool collect_completion(Ui *ui, const RunRecord *run, long long left, bool *have_after, BlockKind *after)
+{
+    char duration[64], line[96];
+    format_duration(run->ended_ms - run->started_ms, duration, sizeof duration);
+    snprintf(line, sizeof line, "── %s ──", duration);
+    Rows *rows = &ui->block_rows;
+    rows_clear(rows, ui->collected.width);
+    Style ink = fill_style(ui);
+    if (!rows_add(rows, ink)) return false;
+    ink.fg = ui->theme.muted;
+    if (left < done_fade_ms && ink.fg < color_default && ink.bg < color_default) {
+        uint32_t color = 0;
+        for (int shift = 0; shift < 24; shift += 8) {
+            int fg = (ink.fg >> shift) & 255;
+            int bg = (ink.bg >> shift) & 255;
+            color |= (uint32_t)(bg + (fg - bg) * left / done_fade_ms) << shift;
+        }
+        ink.fg = color;
+    }
+    int column = transcript_margin(&ui->theme, rows->width) + ui->theme.tool_padding;
+    if (column + text_width(line, strlen(line)) <= rows->width) {
+        rows_put_text(rows, 0, column, line, ink);
+    } else {
+        rows_put_text(rows, 0, 0, duration, ink);
+    }
+    return push_block(ui, BLOCK_DONE, have_after, after);
+}
+
 // How runs ended, after this many items: the done line, "stopped", or the
 // errors, bottom first.
 static bool collect_runs_after(Ui *ui, size_t items, bool *have_after, BlockKind *after)
@@ -1964,6 +2204,13 @@ static bool collect_runs_after(Ui *ui, size_t items, bool *have_after, BlockKind
         bool ok = true;
         switch (run->outcome) {
         case RUN_DONE: {
+            if (ui->theme.done_fade) break;
+            if (ui->theme.done_rules) {
+                if (run->ended_ms - run->started_ms < 60000) break;
+                ok = collect_activity(ui, have_after, after) &&
+                     collect_completion(ui, run, done_fade_ms, have_after, after);
+                break;
+            }
             char line[512];
             format_done_line(ui, run, line, sizeof line);
             Block block = {BLOCK_DONE, line, strlen(line), 0, STATUS_NONE};
@@ -2029,7 +2276,11 @@ static uint32_t lighten(uint32_t color)
     return (red << 16) | (green << 8) | blue;
 }
 
-// The spinner row: "⠋ 12s · bash 3s", or with a word, "⠋ Working… (12s)".
+static bool spinner_ellipsis(const char *word, size_t length)
+{
+    return length >= 3 && (!memcmp(word + length - 3, "…", 3) || !memcmp(word + length - 3, "...", 3));
+}
+
 // A spinner row: the theme's frame, word shimmering, then inner (the time
 // and so on) in brackets, or alone if there is no word.
 static bool spinner_row(Ui *ui, long long elapsed_ms, const char *word, const char *inner, bool *have_after,
@@ -2045,15 +2296,52 @@ static bool spinner_row(Ui *ui, long long elapsed_ms, const char *word, const ch
     spinner.fg = theme->spinner;
     Style muted = fill_style(ui);
     muted.fg = theme->muted;
-    char frame[8];
-    spinner_frame(theme, elapsed_ms, frame, sizeof frame);
     int column = transcript_margin(theme, rows->width);
+    // Line up with tool summaries, including their narrow-window fallback.
+    if (rows->width >= 2 * (column + theme->tool_padding) + 8) {
+        column += theme->tool_padding;
+    }
+    if (theme->spinner_fragments) {
+        int width = rows->width - column - 1;
+        if (theme->spinner_stats && width >= 14) {
+            char timer[40];
+            snprintf(timer, sizeof timer, "(%.32s)", inner);
+            int offset = width - (int)strlen(timer);
+            if (offset >= 8) {
+                rows_put_text(rows, 0, column + offset, timer, muted);
+                width = offset - 1;
+            }
+        }
+        if (width > 0) {
+            char line[4 * max_dimension + 1];
+            fragment_summary(line, width, word, strlen(word));
+            long long wait_ms = 0;
+            if (word == ui->fragment && line[0]) {
+                wait_ms = ui->fragment_wait_ms;
+            }
+            fragment_draw(rows_at(rows, 0) + column, width, theme, line, elapsed_ms, wait_ms);
+        }
+        return push_block(ui, BLOCK_NOTICE, have_after, after);
+    }
+    // A pulsing word replaces the moving frame here, not on the board.
+    bool pulse = word[0] && theme->spinner_pulse < color_default && theme->spinner < color_default;
+    char frame[8] = "";
+    if (pulse) {
+        frame[0] = ' '; // Keep the word aligned with the transcript text.
+    } else {
+        spinner_frame(theme, elapsed_ms, frame, sizeof frame);
+    }
     if (frame[0] != '\0') {
         column = rows_put_text(rows, 0, column, frame, spinner);
         column = rows_put_text(rows, 0, column, " ", spinner);
     }
+    int word_start = column;
     // The word, one character at a time for the shimmer.
     size_t length = strlen(word);
+    bool dots = pulse && spinner_ellipsis(word, length);
+    if (dots) {
+        length -= 3;
+    }
     int characters = 0;
     size_t position = 0;
     while (position < length) {
@@ -2061,7 +2349,10 @@ static bool spinner_row(Ui *ui, long long elapsed_ms, const char *word, const ch
         position += utf8_decode(word + position, length - position, &codepoint);
         characters++;
     }
-    int bright = spinner_shimmer_position(theme, elapsed_ms, characters);
+    int bright = -1;
+    if (!pulse) {
+        bright = spinner_shimmer_position(theme, elapsed_ms, characters);
+    }
     position = 0;
     int index = 0;
     while (position < length) {
@@ -2071,13 +2362,18 @@ static bool spinner_row(Ui *ui, long long elapsed_ms, const char *word, const ch
         memcpy(character, word + position, used);
         character[used] = '\0';
         Style style = spinner;
-        if (bright >= 0 && (index == bright || index == bright + 1)) {
+        if (pulse) {
+            style = spinner_letter(theme, elapsed_ms, characters, index, style);
+        } else if (bright >= 0 && (index == bright || index == bright + 1)) {
             style.fg = lighten(theme->spinner);
             style.flags = STYLE_BOLD;
         }
         column = rows_put_text(rows, 0, column, character, style);
         position += used;
         index++;
+    }
+    if (dots) {
+        column = rows_put_text(rows, 0, column, spinner_dots(elapsed_ms), spinner);
     }
     if (theme->spinner_stats) {
         char stats[256];
@@ -2086,6 +2382,26 @@ static bool spinner_row(Ui *ui, long long elapsed_ms, const char *word, const ch
             snprintf(stats, sizeof stats, "%s", inner);
         } else {
             snprintf(stats, sizeof stats, " (%s)", inner);
+        }
+        // Reserve the widest rotating word, in terminal cells. Prefer
+        // the timer over padding on narrow screens.
+        if (theme->spinner_rotate_s > 0 && word[0]) {
+            int widest = 0;
+            for (int i = 0; i < theme->spinner_words.count; i++) {
+                const char *candidate = theme_text(theme, theme->spinner_words.items[i]);
+                size_t bytes = strlen(candidate);
+                int width = text_width(candidate, bytes);
+                if (pulse && spinner_ellipsis(candidate, bytes)) {
+                    width = text_width(candidate, bytes - 3) + 3;
+                }
+                if (width > widest) {
+                    widest = width;
+                }
+            }
+            int target = word_start + widest;
+            if (target > column && target + text_width(stats, strlen(stats)) < rows->width) {
+                column = target;
+            }
         }
         rows_put_text(rows, 0, column, stats, muted);
     }
@@ -2107,6 +2423,14 @@ static bool collect_spinner(Ui *ui, long long now_ms, bool *have_after, BlockKin
     format_duration(elapsed_ms, duration, sizeof duration);
     char inner[200];
     snprintf(inner, sizeof inner, "%s", duration);
+    if (ui->theme.spinner_fragments) {
+        long long age = now_ms - ui->fragment_started_ms;
+        word = "";
+        if (ui->theme.spinner_summaries) {
+            word = ui->fragment;
+        }
+        return spinner_row(ui, age, word, duration, have_after, after);
+    }
     if (ui->running_tool.length > 0 && ui->turn.stops_sent == 0) {
         const char *name = ui->running_tool.data;
         size_t name_length = strcspn(name, " ");
@@ -2190,7 +2514,7 @@ static int welcome_slide_progress(const Ui *ui, long long now_ms)
 }
 
 // The welcome: the picture beside the title and lines, at the very top.
-static bool collect_welcome(Ui *ui, long long now_ms, bool *have_after, BlockKind *after)
+static bool prepare_welcome(Ui *ui, long long now_ms, int centring)
 {
     const Theme *theme = &ui->theme;
     Variables variables;
@@ -2215,28 +2539,20 @@ static bool collect_welcome(Ui *ui, long long now_ms, bool *have_after, BlockKin
     }
     const char *picture[theme_max_art_rows];
     int picture_rows = mascot_rows(&ui->mascot, theme, picture, theme_max_art_rows);
-    // Alone on the screen, it sits in the middle; when the chat begins, it
-    // slides to its place.
-    ui->welcome_alone = !*have_after;
-    if (ui->welcome_was_alone && !ui->welcome_alone && ui->scroll == 0) {
-        ui->welcome_slide_ms = now_ms;
-    }
-    ui->welcome_was_alone = ui->welcome_alone;
-    int centring = 0;
-    if (ui->welcome_alone) {
-        centring = 1000;
-    } else if (ui->welcome_slide_ms > 0) {
-        centring = 1000 - welcome_slide_progress(ui, now_ms);
-    }
     rows_clear(&ui->block_rows, ui->collected.width);
     WelcomeFrame frame = {
         .centring = centring,
         .available_rows = ui->keep_rows,
         .now_ms = now_ms,
         .interval_ms = &ui->widget_interval_ms,
+        .elapsed_ms = now_ms - ui->welcome_open_ms,
+        .glint_row = mascot_glint_row(&ui->mascot),
     };
     int progress = 0;
     if (ui->welcome_leaving_ms > 0) {
+        if (theme->welcome_widget == &inscription_widget) {
+            frame.elapsed_ms = ui->welcome_leaving_ms - ui->welcome_open_ms;
+        }
         progress = (int)((now_ms - ui->welcome_leaving_ms) * 1000 / theme->transition_ms);
         if (theme->transition == TRANSITION_COLLAPSE && theme->welcome_widget != nullptr) {
             frame.collapse = progress;
@@ -2250,6 +2566,33 @@ static bool collect_welcome(Ui *ui, long long now_ms, bool *have_after, BlockKin
     }
     if (progress > 0) {
         transition_rows(ui, progress);
+    }
+    return true;
+}
+
+static bool fading_inscription(const Ui *ui)
+{
+    return ui->welcome_leaving_ms > 0 && ui->theme.welcome_widget == &inscription_widget &&
+           ui->theme.transition == TRANSITION_DISSOLVE;
+}
+
+static bool collect_welcome(Ui *ui, long long now_ms, bool *have_after, BlockKind *after)
+{
+    // Alone on the screen, it sits in the middle; when the chat begins, it
+    // slides to its place.
+    ui->welcome_alone = !*have_after;
+    if (ui->welcome_was_alone && !ui->welcome_alone && ui->scroll == 0) {
+        ui->welcome_slide_ms = now_ms;
+    }
+    ui->welcome_was_alone = ui->welcome_alone;
+    int centring = 0;
+    if (ui->welcome_alone) {
+        centring = 1000;
+    } else if (ui->welcome_slide_ms > 0) {
+        centring = 1000 - welcome_slide_progress(ui, now_ms);
+    }
+    if (!prepare_welcome(ui, now_ms, centring)) {
+        return false;
     }
     int before = ui->seen_rows;
     if (!push_block(ui, BLOCK_NOTICE, have_after, after)) {
@@ -2271,9 +2614,10 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
     bool seeking = skip > 0 && ui->anchor_rows > 0 && ui->collected.width == width;
     rows_clear(&ui->collected, width);
     ui->skip_rows = skip;
+    int previous_height = ui->keep_rows;
     ui->keep_rows = keep;
     ui->seen_rows = 0;
-    ui->activity = (ToolActivity){.expanded = ui->expanded, .expanded_count = ui->expanded_count};
+    ui->activity = (ToolActivity){.live = turn_running(ui), .expanded = ui->expanded, .expanded_count = ui->expanded_count};
     ui->job_visible = false;
     memset(ui->tool_rows, 0, sizeof ui->tool_rows);
     ui->welcome_drawn = false;
@@ -2282,18 +2626,30 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
     bool have_after = false;
     BlockKind after = BLOCK_NOTICE;
     bool ok = true;
-    // Finish the exit in the same space as the idle artwork. The runner
-    // keeps working; its transcript is revealed when the effect ends.
-    if (ui->welcome_leaving_ms > 0 && (ui->theme.transition == TRANSITION_COLLAPSE ||
+    // Other widgets retain their full-screen exit.
+    if (ui->welcome_leaving_ms > 0 && !fading_inscription(ui) && (ui->theme.transition == TRANSITION_COLLAPSE ||
         (ui->theme.welcome_widget != nullptr && ui->theme.transition == TRANSITION_DISSOLVE))) {
         ok = collect_welcome(ui, now_ms, &have_after, &after);
         return ok && window_full(ui);
     }
-    if (ui->build_pid > 0) {
+    // Collect bottom first: pending steering stays just above the composer.
+    if (ui->steering.text.length) {
+        const Buf *text = &ui->steering.text;
+        Block pending = {BLOCK_NOTICE, text->data, text->length, 0, STATUS_NONE};
+        ok = collect_block(ui, &pending, &have_after, &after);
+        const char *label = "Steering · pending";
+        if (can_edit_steering(ui)) label = "Steering · ↑ edit latest";
+        Block heading = {BLOCK_NOTICE, label, strlen(label), 0, STATUS_NONE};
+        ok = ok && collect_block(ui, &heading, &have_after, &after);
+    }
+    if (ok && ui->build_pid > 0) {
         ok = collect_build(ui, now_ms, &have_after, &after);
     }
     if (ok && turn_running(ui)) {
         ok = collect_spinner(ui, now_ms, &have_after, &after);
+    } else if (ok && ui->done_until_ms > now_ms && ui->chat.run_count) {
+        const RunRecord *run = &ui->chat.runs[ui->chat.run_count - 1];
+        ok = collect_completion(ui, run, ui->done_until_ms - now_ms, &have_after, &after);
     }
     // What is streaming now, bottom first. A running tool's call is already
     // in the chat; the spinner says how long it has run.
@@ -2335,9 +2691,12 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
         }
         if (seeking && i == ui->anchor_item) {
             seeking = false;
-            int growth = ui->seen_rows - ui->anchor_rows;
+            // The scroll offset counts from the bottom, but the reader's
+            // position is relative to the top. A taller draft hides rows
+            // at the bottom just like new output arriving below the view.
+            int growth = ui->seen_rows - ui->anchor_rows + previous_height - keep;
             if (growth != 0) {
-                // The caller recollects only when the tail changes height.
+                // Recollect once with the corrected offset.
                 ui->anchor_rows = 0;
                 ui->scroll += growth;
                 if (ui->scroll < 0) {
@@ -2399,7 +2758,7 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
         }
     }
     ok = ok && collect_activity(ui, &have_after, &after);
-    if (ok && welcome_shown(ui) && !window_full(ui)) {
+    if (ok && welcome_shown(ui) && !fading_inscription(ui) && !window_full(ui)) {
         ok = collect_welcome(ui, now_ms, &have_after, &after);
     }
     return window_full(ui);
@@ -2485,7 +2844,23 @@ static void draw_status(Ui *ui, int row, bool header)
     screen_fill(screen, row, 0, screen->columns, base);
     Variables variables;
     fill_variables(ui, &variables);
-    int column = draw_template(ui, true, row, theme->margin, left, &variables, base);
+    int column = theme->margin;
+    if (!header && ui->mode_owner) {
+        Style accent = {theme->accent, base.bg, STYLE_BOLD};
+        column = screen_text(screen, row, column, screen->columns, ui->mode.label, strlen(ui->mode.label), accent);
+        column += 2;
+        right = ""; // The ordinary model and token count need not apply here.
+    }
+    if (!header && ui->confirmation_until_ms > monotonic_ms()) {
+        Style mark = {theme->accent, base.bg, 0};
+        column = screen_text(screen, row, column, screen->columns, "✓ ", strlen("✓ "), mark);
+        column = screen_text(screen, row, column, screen->columns, ui->confirmation, strlen(ui->confirmation), base);
+    } else {
+        if (!header) {
+            ui->confirmation_until_ms = 0;
+        }
+        column = draw_template(ui, true, row, column, left, &variables, base);
+    }
     if (!header && ui->image_count > 0) {
         char images[64];
         const char *plural = "s";
@@ -2632,6 +3007,13 @@ static void draw(Ui *ui)
     Screen *screen = &ui->screen;
     const Theme *theme = &ui->theme;
     long long now_ms = monotonic_ms();
+    // A run record can arrive while the spinner still owns this row.
+    // Give the duration its full hold starting with the first visible frame.
+    if (ui->done_pending && !turn_running(ui) && !ui->shell.open && !ui->scroll) {
+        ui->done_pending = false;
+        ui->done_until_ms = now_ms + done_hold_ms + done_fade_ms;
+    }
+    if (now_ms >= ui->done_until_ms) ui->done_until_ms = 0;
     if (ui->welcome_leaving_ms > 0 && now_ms - ui->welcome_leaving_ms >= theme->transition_ms) {
         ui->welcome_gone = true;
         ui->welcome_leaving_ms = 0;
@@ -2659,6 +3041,17 @@ static void draw(Ui *ui)
             ui->scroll = 0;
         }
         filled = collect_rows(ui, screen->columns, ui->scroll, view_rows, now_ms);
+    }
+    // Keep the dissolving logo out of transcript layout. Live rows paint
+    // over it immediately and stay put when the last dots disappear.
+    if (fading_inscription(ui) && !filled && prepare_welcome(ui, now_ms, 1000)) {
+        int height = ui->block_rows.count;
+        int top = welcome_bottom(theme, view_rows, height) + 1 - height;
+        for (int i = 0; i < height; i++) {
+            if (top + i >= 0 && top + i < view_rows) {
+                screen_put_cells(screen, ui->view_top + top + i, rows_at(&ui->block_rows, i), screen->columns);
+            }
+        }
     }
     int total = ui->collected.count;
     // The chat hangs from the top until it fills the view, if the theme
@@ -2690,24 +3083,13 @@ static void draw(Ui *ui)
         int row = ui->chat_bottom - i;
         if (row >= ui->view_top && row < composer.view_rows) {
             screen_put_cells(screen, row, rows_at(&ui->collected, i), ui->collected.width);
+            extensions_style_row(screen->back + row * screen->columns, screen->columns);
         }
     }
     if (menu_open(ui)) {
         composer_menu(screen, theme, &ui->completion, ui->completion_selected, composer.menu_bottom);
     }
     draw_status(ui, status_row, false);
-    // Borrow an existing row so copying never shifts the transcript.
-    if (ui->copy_until_ms > now_ms) {
-        int row = composer.notice_row;
-        if (row == status_row) {
-            screen_fill(screen, row, 0, screen->columns, fill_style(ui));
-        }
-        Style notice = fill_style(ui);
-        notice.fg = theme->code;
-        screen_text(screen, row, theme->margin, screen->columns, ui->copy_notice, strlen(ui->copy_notice), notice);
-    } else {
-        ui->copy_until_ms = 0;
-    }
     if (ui->shell.open && !shell_draw(&ui->shell, screen, theme)) {
         shell_close(&ui->shell);
         add_notice_str(ui, BLOCK_ERROR, "could not resize the shell");
@@ -2720,6 +3102,8 @@ static void open_board(Ui *ui)
 {
     Board *board = &ui->board;
     board->count = 0;
+    board->first_row = 0;
+    board->cursor_id[0] = '\0';
     board->mode = BOARD_BROWSE;
     board->failed = false;
     board->query[0] = '\0';
@@ -2922,11 +3306,17 @@ static void finish_build(Ui *ui)
         waited = waitpid(ui->build_pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
     ui->build_pid = -1;
+    char requested[32];
+    snprintf(requested, sizeof requested, "%s", ui->restart_chat);
+    ui->restart_chat[0] = '\0';
     if (waited < 0) {
         report("collecting the build failed: %s", strerror(errno));
         return;
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (requested[0] && (!allow_agent_restart(ui, requested) || turn_running(ui))) {
+            return;
+        }
         restart_now(ui);
         return;
     }
@@ -3099,15 +3489,6 @@ static bool render(Ui *ui)
         }
     } else if (!ui->hover_only) {
         draw(ui);
-        bool animating = ui->welcome_drawn && ui->widget_interval_ms > 0 &&
-                         !ui->board.open && !ui->extensions.open && !ui->shell.open;
-        if (animating) {
-            screen_refresh_animation(&ui->screen);
-        } else if (ui->widget_animating) {
-            // Retire the final animation patches when the widget leaves.
-            screen_invalidate(&ui->screen);
-        }
-        ui->widget_animating = animating;
     }
     ToolGroup hover = {0};
     if (!ui->selecting_rows) {
@@ -3166,7 +3547,7 @@ static int wait_ms(Ui *ui)
         }
     }
     bool picture_moves = ui->theme.welcome_widget == nullptr &&
-                         (ui->theme.blink_rows > 0 || ui->theme.gesture_count > 0);
+                         (ui->theme.blink_rows > 0 || ui->theme.gesture_count > 0 || ui->mascot.glint > 0);
     if (ui->welcome_drawn && ui->widget_interval_ms > 0 && !ui->extensions.open && !dragging_rows(ui)) {
         long long frame = now_ms + ui->widget_interval_ms;
         if (next_ms < 0 || frame < next_ms) {
@@ -3180,8 +3561,14 @@ static int wait_ms(Ui *ui)
     if (moving && (next_ms < 0 || now_ms + transition_frame_ms < next_ms)) {
         next_ms = now_ms + transition_frame_ms;
     }
-    if (!dragging_rows(ui) && ui->copy_until_ms > 0 && (next_ms < 0 || ui->copy_until_ms < next_ms)) {
-        next_ms = ui->copy_until_ms;
+    if (ui->done_until_ms && !dragging_rows(ui) && !ui->extensions.open) {
+        long long frame = ui->done_until_ms - done_fade_ms;
+        if (frame <= now_ms) frame = now_ms + 40;
+        if (frame > ui->done_until_ms) frame = ui->done_until_ms;
+        if (next_ms < 0 || frame < next_ms) next_ms = frame;
+    }
+    if (!dragging_rows(ui) && ui->confirmation_until_ms > 0 && (next_ms < 0 || ui->confirmation_until_ms < next_ms)) {
+        next_ms = ui->confirmation_until_ms;
     }
     if (ui->drag_direction && (next_ms < 0 || ui->drag_next_ms < next_ms)) {
         next_ms = ui->drag_next_ms;
@@ -3328,6 +3715,8 @@ static bool ui_allocate(Ui *ui)
     ui->build_fd = -1;
     buf_init(&ui->build_output, max_notice_bytes - 16);
     buf_init(&ui->own_errors_in, max_pipe_line_bytes);
+    buf_init(&ui->steering.text, max_stream_bytes);
+    buf_init(&ui->steering.latest, 32);
     buf_init(&ui->stream_text, max_stream_bytes);
     buf_init(&ui->stream_reasoning, max_stream_bytes);
     buf_init(&ui->running_tool, 64 * 1024);
@@ -3432,6 +3821,8 @@ static void ui_free(Ui *ui)
     free(ui->board.states);
     buf_free(&ui->own_errors_in);
     buf_free(&ui->build_output);
+    buf_free(&ui->steering.text);
+    buf_free(&ui->steering.latest);
     buf_free(&ui->stream_text);
     buf_free(&ui->stream_reasoning);
     buf_free(&ui->running_tool);

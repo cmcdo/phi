@@ -130,12 +130,16 @@ typedef struct {
     uint32_t selection;
     // The welcome picture (key "art").
     uint32_t art_color;
+    // A light that runs down the picture before the intro and at idle; unset
+    // means none (key "welcome.glint").
+    uint32_t glint;
 
     // Optional semantic colours.
     uint32_t border;
     uint32_t user_background;
     uint32_t prompt_background;
     uint32_t prompt_text;
+    uint32_t prompt_command;
     uint32_t replace;
     uint32_t footer_text;
     uint32_t footer_background;
@@ -248,12 +252,17 @@ typedef struct {
     int spinner_interval_ms;
     ThemeList spinner_words;
     int spinner_rotate_s;
+    uint32_t spinner_pulse; // Optional peak colour for the rolling highlight.
     bool spinner_shimmer;
     bool spinner_stats;
+    bool spinner_fragments;
+    bool spinner_summaries;
 
     // The line left after a turn: "✻ Baked for 12s · done 1:36 PM".
     ThemeList done_words;
     bool done_clock;
+    bool done_fade;
+    bool done_rules;
     DoneAlign done_align;
 
     // The welcome block, first in every chat.
@@ -281,7 +290,7 @@ typedef struct {
 
 void theme_free(Theme *theme);
 
-// The built-in theme.
+// Shared base for theme files and the default Phi overlay.
 [[nodiscard]] bool theme_builtin(Theme *theme);
 
 // A standalone theme file over the built-in defaults, without phi.config.

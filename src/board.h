@@ -17,6 +17,10 @@ typedef struct {
     ChatState *states;
     size_t count;
     size_t selected;
+    // Board rows include headings and gaps, not just chats.
+    size_t first_row;
+    size_t cursor_row;
+    char cursor_id[32];
     bool folded[4];
     enum { BOARD_BROWSE, BOARD_SEARCH, BOARD_RENAME } mode;
     char query[160];
@@ -31,5 +35,5 @@ void board_read(Board *board);
 void board_focus(Board *board);
 // True when the user wants to open the selected chat.
 bool board_input(Board *board, const Key *key, const Buf *paste);
-void board_draw(const Board *board, Screen *screen, const Theme *theme);
+void board_draw(Board *board, Screen *screen, const Theme *theme);
 int board_wait_ms(const Board *board, const Theme *theme, long long now_ms);

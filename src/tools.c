@@ -665,6 +665,9 @@ static bool tool_job_stop(const JsonDoc *doc, const char *chat_id, Buf *output)
 bool tool_detail(const char *name, const char *arguments, size_t arguments_length, Buf *detail)
 {
     buf_clear(detail);
+    if (!strcmp(name, "restart")) {
+        return buf_append_str(detail, "Phi after this turn");
+    }
     // The argument shown: the command for bash and job_start, the files for
     // apply_patch, the job for the other job tools, the path for the rest.
     const char *key = "path";

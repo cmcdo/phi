@@ -92,6 +92,25 @@ static bool send_tool_event(Events *events, EventKind kind, const Buf *summary, 
     return events_emit(events, &event);
 }
 
+static bool request_restart(Chat *chat, const Buf *arguments, Buf *output)
+{
+    buf_clear(output);
+    if (!chat->can_restart) {
+        return buf_append_str(output, "error: restart requires a foreground, non-temporary Phi chat");
+    }
+    JsonDoc doc;
+    if (!json_parse(arguments->data, arguments->length, &doc)) {
+        return buf_append_str(output, "error: expected {}");
+    }
+    bool empty = doc.tokens[0].type == JSON_OBJECT && doc.count == 1;
+    json_free(&doc);
+    if (!empty) {
+        return buf_append_str(output, "error: restart takes no arguments");
+    }
+    chat->restart_requested = true;
+    return buf_append_str(output, "Restart requested for after your final reply. It has not run yet.");
+}
+
 // Runs every function call among the chat's items from first onwards and
 // appends their outputs. *called reports whether there were any.
 static bool run_calls(Chat *chat, size_t first, Events *events, bool *called)
@@ -155,9 +174,14 @@ static bool run_calls(Chat *chat, size_t first, Events *events, bool *called)
             continue;
         }
         ok = tool_describe(name.data, arguments.data, arguments.length, &summary) &&
-             send_tool_event(events, EVENT_TOOL_START, &summary, nullptr) &&
-             tool_run(name.data, arguments.data, arguments.length, chat->cwd.data, chat->id,
-                      chat_tools(chat)->data, &output, &attach, &diff);
+             send_tool_event(events, EVENT_TOOL_START, &summary, nullptr);
+        if (ok && !strcmp(name.data, "restart")) {
+            buf_clear(&attach);
+            ok = request_restart(chat, &arguments, &output);
+        } else if (ok) {
+            ok = tool_run(name.data, arguments.data, arguments.length, chat->cwd.data, chat->id,
+                          chat_tools(chat)->data, &output, &attach, &diff);
+        }
         ImageRef image;
         bool has_image = false;
         if (ok && attach.length > 0) {

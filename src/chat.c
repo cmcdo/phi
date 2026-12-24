@@ -52,6 +52,8 @@ static void chat_init(Chat *chat)
     buf_init(&chat->instructions_json, max_instructions_bytes);
     buf_init(&chat->tools_json, max_tools_bytes);
     buf_init(&chat->prompt_tools_json, max_tools_bytes);
+    chat->can_restart = false;
+    chat->restart_requested = false;
     buf_init(&chat->items, max_items_bytes);
     chat->history = nullptr;
     chat->history_count = 0;
@@ -459,7 +461,8 @@ bool chat_create(Chat *chat, const char *cwd, const char *model, const char *eff
 }
 
 // Writes {"KEY":JSON} and remembers the item.
-static bool append_item_line(Chat *chat, const char *key, const char *json, size_t length, bool summary, const Buf *diff)
+static bool append_item_line(Chat *chat, const char *key, const char *json, size_t length, bool summary,
+                             const Buf *diff, const char *tag)
 {
     size_t room = chat->items.limit_bytes - chat->items.length;
     if (summary) {
@@ -471,7 +474,9 @@ static bool append_item_line(Chat *chat, const char *key, const char *json, size
     }
     Buf line;
     buf_init(&line, max_line_bytes);
-    if (!buf_appendf(&line, "{\"%s\":", key)) {
+    if (!buf_append_str(&line, "{") ||
+        (tag && (!buf_append_str(&line, "\"tag\":") || !json_append_string(&line, tag, strlen(tag)) ||
+                 !buf_append_str(&line, ","))) || !buf_appendf(&line, "\"%s\":", key)) {
         buf_free(&line);
         return false;
     }
@@ -502,17 +507,17 @@ static bool append_item_line(Chat *chat, const char *key, const char *json, size
 
 bool chat_append_item(Chat *chat, const char *json, size_t length)
 {
-    return append_item_line(chat, "item", json, length, false, nullptr);
+    return append_item_line(chat, "item", json, length, false, nullptr, nullptr);
 }
 
 bool chat_append_result(Chat *chat, const char *json, size_t length, const Buf *diff)
 {
-    return append_item_line(chat, "item", json, length, false, diff);
+    return append_item_line(chat, "item", json, length, false, diff, nullptr);
 }
 
 bool chat_append_summary(Chat *chat, const char *json, size_t length)
 {
-    return append_item_line(chat, "compaction", json, length, true, nullptr);
+    return append_item_line(chat, "compaction", json, length, true, nullptr, nullptr);
 }
 
 bool chat_set_context_tokens(Chat *chat, long long tokens)
@@ -576,6 +581,32 @@ static bool read_at(int fd, size_t offset, char *out, size_t bytes)
         bytes -= (size_t)n;
     }
     return true;
+}
+
+bool chat_append_tagged(Chat *chat, const char *json, size_t length, const char *tag)
+{
+    return chat->stage_fd < 0 && strlen(tag) <= max_chat_tag &&
+           append_item_line(chat, "item", json, length, false, nullptr, tag);
+}
+
+bool chat_item_tag(const Chat *chat, size_t index, Buf *tag)
+{
+    buf_clear(tag);
+    if (index >= chat->count) return false;
+    const ItemSpan *span = &chat->spans[index];
+    // Ordinary items don't need any IO. Decode just the wrapper prefix,
+    // completing its missing item with null, even for evicted history.
+    char prefix[6 * max_chat_tag + 64];
+    size_t n = span->prefix;
+    if (n <= strlen("{\"item\":") || span->summary || n > sizeof prefix - 5) return true;
+    if (!read_at(chat->fd, span->file_offset, prefix, n)) return false;
+    if (memcmp(prefix, "{\"tag\":", 7)) return true;
+    memcpy(prefix + n, "null}", 5);
+    JsonDoc doc;
+    if (!json_parse(prefix, n + 5, &doc)) return false;
+    bool ok = json_string_value(&doc, json_get(&doc, 0, "tag"), tag);
+    json_free(&doc);
+    return ok;
 }
 
 static bool restore_preview(int fd, const ItemSpan *span, char *out)

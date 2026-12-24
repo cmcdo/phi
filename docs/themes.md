@@ -18,8 +18,10 @@ spinner.word  Brewing…
   Put it in double quotes to keep them; inside quotes, `\"` is a quote
   and `\\` a backslash.
 - Themes live in `~/.config/phi2/themes/NAME`. A name uses `a-z`, `0-9`,
-  `-` and `_`. Each one starts from the built-in theme, `phi`, and changes
-  only what it names.
+  `-` and `_`. Each file starts from the shared base described in the tables
+  below. Without a file named `phi`, the default `/theme phi` applies
+  [Inscription](../src/default_theme.inc) over that base. Custom themes do not inherit
+  the animated Gothic wordmark, colours or layout.
 - `/theme` names the themes there are. `/theme NAME` switches to one and
   updates `theme NAME` in `~/.config/phi2/phi.config`. You can also put any
   setting below in that file with a `set` prefix, e.g. `set accent #ff9e64`.
@@ -72,6 +74,7 @@ it to `default` explicitly asks for the terminal foreground instead.
 | `user_background` | message band and edges (`user.panel on`) | `panel` |
 | `prompt_background` | editor band and edges (`prompt.panel on`) | `panel` |
 | `prompt_text` | editor text | `text` |
+| `prompt_command` | slash commands and selected completion labels | `accent` |
 | `replace` | Replace mode glyph and coloured mode indicator | `accent` |
 | `footer_text`, `footer_background` | status line | `muted`, `background` |
 | `reply_glyph` | mark before the answer | `text` |
@@ -128,8 +131,8 @@ At most four columns each; `""` for none.
 
 ## Layout
 
-The built-in theme uses a single band for user messages and fine rules
-above and below the composer.
+The shared base uses fine rules above and below the composer. Inscription keeps
+those rules, removes the prompt and message glyphs, and uses two columns of internal padding.
 
 | key | values | built in |
 |-----|--------|----------|
@@ -212,13 +215,18 @@ it took stays at the left: `12s`, or with words, `Baked for 12s`.
 | key | | built in |
 |-----|-|----------|
 | `spinner.frames` | the frames, one character each | `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` |
+| `spinner.summaries` | Decode the latest provider summary through Fragments. It stays through tools and streaming until replaced or the turn ends. On in Inscription; `thinking` separately controls transcript visibility. | off |
+| `spinner.fragments` | `on` shows two changing hex digits in `spinner` colour. The pair travels right, revealing each new summary behind it. With `spinner.pulse`, a highlight moves across the intact text at one column per three intervals (on in Inscription) | off |
 | `spinner.interval` | milliseconds per frame, 16–5000 | 80 |
 | `spinner.word` | *list*: words; each turn starts at a random one | none |
 | `spinner.rotate` | seconds before the next word, 0 to keep one word | 0 |
+| `spinner.pulse` | peak colour of a rolling bold highlight, replacing the frame and shimmer. It moves one letter per interval. A trailing `…` or `...` cycles through one, two and three dots | none |
 | `spinner.shimmer` | a bright spot that runs across the word | on |
 | `spinner.stats` | the elapsed time, and the tool running | on |
 | `done.word` | *list*: "WORD for 12s", one at random | none |
 | `done.clock` | add the time the turn ended: "· 13:57" | off |
+| `done.rules` | Keep a muted `── 1m 12s ──` under successful turns lasting at least one minute. On in Inscription. | off |
+| `done.fade` | Override the permanent success line with a three-second duration that fades over 400 ms. | off |
 | `done.align` | `left` or `right` | left |
 
 ## The welcome
@@ -231,11 +239,12 @@ place with the chat below it.
 | key | | built in |
 |-----|-|----------|
 | `welcome` | show it | on |
-| `welcome.renderer` | `art` for theme pictures or a linked widget's extension name | art |
+| `welcome.renderer` | `art` for theme pictures, `inscription` for Gothic PHI with a one-time drain from `accent` to `art` (Ebb), or a linked widget's extension name | art |
 | `welcome.position` | vertical position while alone: `top`, `center`, `bottom` | center |
 | `welcome.title` | template | `φ  phi` |
 | `welcome.line` | *list* of templates | the path |
 | `welcome.art` | *list*: the picture's rows | none |
+| `welcome.glint` | colour of a single light moving down the centre of the art before the intro and every fourth idle turn when gestures or blinks are present | none |
 | `welcome.blink` | *list*: the rows shown for a moment now and then | none |
 | `welcome.keep` | keep it above the chat; `off` makes it go at the first prompt | off |
 | `welcome.transition` | `none`, `slide`, `dissolve` or `collapse` | dissolve |

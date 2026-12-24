@@ -65,9 +65,9 @@ static InputShape shape_input(const Editor *editor, const Theme *theme, int star
     if (theme->prompt_panel) {
         text_style.bg = theme_color(theme->prompt_background, theme->panel);
     }
-    // A known command at the start is drawn in the accent colour.
+    // Match a known command to the selected completion.
     Style command_style = text_style;
-    command_style.fg = theme->accent;
+    command_style.fg = theme_color(theme->prompt_command, theme->accent);
     command_style.flags = STYLE_BOLD;
     size_t command_length = 0;
     if (text->length > 0 && text->data[0] == '/') {
@@ -215,7 +215,7 @@ void composer_menu(Screen *screen, const Theme *theme, const Completion *complet
         Style label = base;
         label.fg = theme->text;
         if (chosen) {
-            label.fg = theme->accent;
+            label.fg = theme_color(theme->prompt_command, theme->accent);
             label.flags = STYLE_BOLD;
         }
         Style detail = base;
@@ -367,9 +367,5 @@ Composer composer_draw(Screen *screen, const Editor *editor, const Theme *theme)
         cursor = CURSOR_BAR;
     }
     screen_set_cursor(screen, input_top + shape.cursor_row - first_row, shape.cursor_column, cursor);
-    int notice_row = status_row;
-    if (rule_above > 0 && panel_top > 0) {
-        notice_row = panel_top - 1;
-    }
-    return (Composer){view_rows, panel_top - edge - rule_above - 1, notice_row};
+    return (Composer){view_rows, panel_top - edge - rule_above - 1};
 }

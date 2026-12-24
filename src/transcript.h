@@ -81,12 +81,14 @@ typedef struct {
     size_t writes;
     size_t patches;
     size_t commands;
+    bool live;
+    char pending[512];
 } ToolActivity;
 
 // Empty when the call is not part of a locally expanded summary.
 ToolGroup transcript_expanded(const ToolActivity *activity, size_t index);
 
-// Formats and clears a group of successful calls. Empty if none.
+// Formats and clears a compact group, including its pending shell call. Empty if none.
 void transcript_activity(ToolActivity *activity, char *line, size_t size);
 
 // Turns item index of the chat into a block. Compact calls accumulate in
@@ -111,6 +113,8 @@ typedef struct {
     long long now_ms;
     int collapse;
     int *interval_ms; // Optional output: requested only if the widget fits.
+    long long elapsed_ms;
+    int glint_row;    // The picture row the glint is on, from 1; 0 for none.
 } WelcomeFrame;
 
 // Appends the welcome block: the picture (rows of text) beside the title

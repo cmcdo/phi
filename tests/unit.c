@@ -1207,6 +1207,77 @@ static void test_theme(void)
     buf_free(&expanded);
 }
 
+// Exercise optional motion effects independently of the selected theme.
+static void test_theme_effects(void)
+{
+    Theme theme = builtin_theme();
+    Buf reason;
+    buf_init(&reason, 1024);
+    const char effects[] = "spinner.interval 70\nspinner.pulse #fff4d5\n"
+                           "welcome.glint #f6e3b8\n"
+                           "welcome.art \"    x  \"\nwelcome.art \"  xxx  \"\nwelcome.art xxxxxxx\n"
+                           "welcome.art \"  xxx  \"\nwelcome.art \"  x    \"\n"
+                           "welcome.blink a\nwelcome.blink b\nwelcome.blink c\nwelcome.blink d\nwelcome.blink e\n";
+    CHECK(theme_parse(&theme, effects, strlen(effects), &reason));
+    buf_free(&reason);
+    CHECK(strcmp(spinner_dots(0), ".  ") == 0);
+    CHECK(strcmp(spinner_dots(140), ".. ") == 0);
+    CHECK(strcmp(spinner_dots(280), "...") == 0);
+    CHECK(strcmp(spinner_dots(420), ".  ") == 0);
+    CHECK(strcmp(spinner_dots(-280), ".  ") == 0);
+    // The bold crest crosses Thinking from left to right. Only the two
+    // neighbours share it in the half-step between letters.
+    Style ink = {.fg = theme.spinner};
+    for (int i = 0; i < 8; i++) {
+        int at = 140 + 70 * i;
+        for (int j = 0; j < 8; j++) {
+            Style letter = spinner_letter(&theme, at, 8, j, ink);
+            CHECK((letter.flags == STYLE_BOLD) == (j == i));
+            CHECK((letter.fg == theme.spinner_pulse) == (j == i));
+            Style between = spinner_letter(&theme, at + 35, 8, j, ink);
+            CHECK((between.flags == STYLE_BOLD) == (j == i || j == i + 1));
+        }
+    }
+    CHECK(spinner_next_ms(&theme, 140) == 175);
+    CHECK(spinner_letter(&theme, 140, 8, 1, ink).fg > ink.fg);
+    CHECK(spinner_letter(&theme, 140, 8, 4, ink).fg == ink.fg);
+    CHECK(theme.glint == 0xf6e3b8);
+    Mascot mascot;
+    mascot_start(&mascot, &theme, 0, 7);
+    CHECK(!mascot_step(&mascot, &theme, 399) && !mascot_glint_row(&mascot));
+    const int stem[] = {4, 3, 3, 3, 2};
+    const char *art[theme_max_art_rows];
+    Rows rows;
+    rows_init(&rows, 40);
+    for (int i = 0; i < 5; i++) {
+        CHECK(mascot_step(&mascot, &theme, 400 + i * 80));
+        CHECK(mascot_rows(&mascot, &theme, art, theme_max_art_rows) == 5);
+        WelcomeFrame frame = {.glint_row = mascot_glint_row(&mascot)};
+        rows_clear(&rows, 40);
+        CHECK(transcript_welcome(&theme, art, 5, "", nullptr, 0, frame, &rows));
+        for (int y = 0; y < 5; y++) {
+            for (int x = 0; x < 7; x++) {
+                bool lit = rows_at(&rows, y)[theme.margin + x].style.fg == theme.glint;
+                CHECK(lit == (y == i && x == stem[i]));
+            }
+        }
+    }
+    rows_free(&rows);
+    CHECK(mascot_step(&mascot, &theme, 800) && !mascot_glint_row(&mascot));
+    for (int turn = 0; turn < 3; turn++) {
+        CHECK(mascot_step(&mascot, &theme, mascot.next_ms));
+        CHECK(mascot.blinking || mascot.gesture >= 0);
+        while (mascot.blinking || mascot.gesture >= 0) {
+            CHECK(!mascot_glint_row(&mascot));
+            CHECK(mascot_rows(&mascot, &theme, art, theme_max_art_rows) == 5);
+            CHECK(mascot_step(&mascot, &theme, mascot.next_ms));
+        }
+    }
+    CHECK(mascot_step(&mascot, &theme, mascot.next_ms));
+    CHECK(mascot_glint_row(&mascot) == 1 && !mascot.blinking && mascot.gesture < 0);
+    theme_free(&theme);
+}
+
 static void test_motion(void)
 {
     Theme theme = builtin_theme();
@@ -1221,6 +1292,7 @@ static void test_motion(void)
     CHECK(spinner_next_ms(&theme, 85) == 160);
     CHECK(spinner_next_ms(&theme, 990) == 1000);
     CHECK(spinner_shimmer_position(&theme, 0, 5) == -2);
+    CHECK(spinner_letter(&theme, 1200, 8, 2, (Style){.fg = theme.spinner}).fg == theme.spinner);
 
     Buf reason;
     buf_init(&reason, 1024);
@@ -1307,6 +1379,34 @@ static void test_branch_and_steer(void)
     CHECK(runner_take_steering(parent.id, &steering) && steering.length == 0);
     CHECK(read_file(path, &steering, 4096));
     CHECK(text_is(&steering, "{\"text\":\"later\"}\n{\"text\":\"last\"}\n"));
+    // Preview is read-only. Up recalls just the displayed token, never a
+    // /queue item, an earlier steer, or a message the worker already took.
+    const char pending[] = "{\"kind\":\"steer\",\"token\":\"a\",\"text\":\"first\"}\n"
+                           "{\"kind\":\"prompt\",\"token\":\"b\",\"text\":\"later\"}\n"
+                           "{\"kind\":\"steer\",\"token\":\"c\",\"text\":\"second\\nline\"}\n";
+    CHECK(write_test_file(path, (const unsigned char *)pending, strlen(pending)));
+    Buf latest, draft;
+    buf_init(&latest, 32);
+    buf_init(&draft, 4);
+    CHECK(runner_pending_steering(parent.id, &steering, &latest));
+    CHECK(text_is(&steering, "first\n\nsecond\nline") && text_is(&latest, "c"));
+    CHECK(!runner_recall_steering(parent.id, latest.data, &draft));
+    buf_free(&draft);
+    buf_init(&draft, 4096);
+    CHECK(!runner_recall_steering(parent.id, "b", &draft));
+    buf_clear(&steering);
+    CHECK(read_file(path, &steering, 4096) && text_is(&steering, pending));
+    CHECK(runner_recall_steering(parent.id, latest.data, &draft) && text_is(&draft, "second\nline"));
+    CHECK(!runner_recall_steering(parent.id, latest.data, &draft) && !draft.length);
+    CHECK(runner_pending_steering(parent.id, &steering, &latest));
+    CHECK(text_is(&steering, "first") && text_is(&latest, "a"));
+    CHECK(runner_take_steering(parent.id, &steering) && text_is(&steering, "first"));
+    CHECK(!runner_recall_steering(parent.id, latest.data, &draft) && !draft.length);
+    CHECK(runner_pending_steering(parent.id, &steering, &latest) && !latest.length && !steering.length);
+    CHECK(read_file(path, &steering, 4096));
+    CHECK(text_is(&steering, "{\"kind\":\"prompt\",\"token\":\"b\",\"text\":\"later\"}\n"));
+    buf_free(&latest);
+    buf_free(&draft);
     buf_free(&steering);
     chat_close(&parent);
 }
@@ -1571,12 +1671,16 @@ static void test_events(void)
           received->events[1].input_tokens == 1234 && received->events[1].cached_tokens == 1024 &&
           received->events[1].output_tokens == 7);
     CHECK(received->events[2].kind == EVENT_COMPACTING);
+    Event restart = event_make(EVENT_RESTART);
+    CHECK(events_emit(&events, &restart));
+    CHECK(read_all(&tail, received) == 0 && received->count == 4);
+    CHECK(received->events[3].kind == EVENT_RESTART && !strcmp(received->events[3].token, "test-work"));
     // Nothing new: nothing read.
-    CHECK(read_all(&tail, received) == 0 && received->count == 3);
+    CHECK(read_all(&tail, received) == 0 && received->count == 4);
     events_close(&events);
     // The file going away is a restart too.
     CHECK(unlink(path) == 0);
-    CHECK(read_all(&tail, received) == 1 && received->count == 3);
+    CHECK(read_all(&tail, received) == 1 && received->count == 4);
     events_tail_free(&tail);
 
     fprintf(stderr, "(an expected message about an unknown event follows)\n");
@@ -2149,6 +2253,23 @@ static void test_transcript(void)
     CHECK(activity.visible.end == opened.end);
     size_t later = chat.count;
     add_item(&chat, "{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\",\"call_id\":\"later\"}");
+    ToolActivity live = {.live = true};
+    CHECK(!transcript_block(&chat, later, &other, &block, &scratch, &live));
+    CHECK(live.group.first == later && live.group.end == later + 1);
+    live.reads = 1;
+    transcript_activity(&live, line, sizeof line);
+    CHECK(strstr(line, "Read 1 file · running ") == line);
+    Block compact = {BLOCK_TOOL_SUMMARY, line, strlen(line), 0, STATUS_NONE};
+    rows_init(&summary_rows, 18);
+    CHECK(transcript_layout(&compact, &other, &summary_rows) && summary_rows.count == 1);
+    rows_free(&summary_rows);
+    CHECK(!live.pending[0]);
+    Block whitespace = {BLOCK_ANSWER, " \n\n\t", 4, 0, STATUS_NONE};
+    rows_init(&summary_rows, 40);
+    CHECK(transcript_layout(&whitespace, &other, &summary_rows) && !summary_rows.count);
+    whitespace.kind = BLOCK_REASONING;
+    CHECK(transcript_layout(&whitespace, &other, &summary_rows) && !summary_rows.count);
+    rows_free(&summary_rows);
     add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"later\",\"output\":\"[exit code 0]\"}");
     CHECK(!transcript_block(&chat, later + 1, &other, &block, &scratch, &activity));
     CHECK(!transcript_block(&chat, later, &other, &block, &scratch, &activity));
@@ -2414,6 +2535,7 @@ static void test_transcript(void)
     // A custom look: your message on the panel, with soft edges and
     // the rail down every row; a mark after a call; the time at the right.
     Theme plain = builtin_theme();
+    CHECK(plain.prompt_command == color_inherit);
     const char padded[] = "layout.margin 2\nglyph.user ┃\nglyph.tool \"\"\nglyph.ok ✓\nglyph.fail ✗\n"
                           "glyph.done \"\"\npanel.edges on\npanel.rail on\ndone.align right\n";
     Buf why;
@@ -2598,22 +2720,18 @@ static void test_screen(void)
     screen_clear(&screen, plain);
     CHECK(screen_text(&screen, 0, 8, 10, "\xe4\xbd\xa0\xe5\xa5\xbd", 6, plain) == 10);
     CHECK(screen_text(&screen, 0, 9, 10, "\xe4\xbd\xa0", 3, plain) == 9);
-    // Even completely static parts of a moving picture must release old
-    // patches. Exercise a height that doesn't divide evenly into bands.
-    CHECK(screen_resize(&screen, 13, 10));
+    // Recolour two glyphs without reprinting the untouched cells between them.
+    screen_clear(&screen, plain);
+    CHECK(screen_text(&screen, 0, 0, 10, "apersistz", 9, plain) == 9);
     buf_clear(&out);
     CHECK(screen_render(&screen, &out));
+    CHECK(screen_text(&screen, 0, 0, 10, "a", 1, red) == 1);
+    Style blue = red;
+    blue.fg = 0x526dff;
+    CHECK(screen_text(&screen, 0, 8, 10, "z", 1, blue) == 9);
     buf_clear(&out);
-    for (int frame = 0; frame < 6; frame++) {
-        screen_refresh_animation(&screen);
-        CHECK(screen_render(&screen, &out));
-    }
-    for (int row = 1; row <= 13; row++) {
-        char address[32];
-        snprintf(address, sizeof address, "\x1b[%d;1H", row);
-        CHECK(contains(&out, address));
-    }
-    CHECK(!contains(&out, "\x1b[2J"));
+    CHECK(screen_render(&screen, &out));
+    CHECK(!contains(&out, "persist") && contains(&out, "\x1b[1;9H\x1b[38;2;82;109;255mz"));
     buf_clear(&out);
     CHECK(screen_render(&screen, &out));
     CHECK(!contains(&out, ";1H"));
@@ -2836,6 +2954,81 @@ static void test_rc(void)
     char name[64];
     CHECK(theme_load(&theme, name, sizeof name));
     CHECK(theme.accent == 0x102030 && strcmp(name, "phi") == 0);
+    CHECK(theme.margin == 0 && theme.welcome && theme.welcome_widget == &inscription_widget);
+    CHECK(!theme.glyph_prompt.length && !theme.glyph_user.length && !theme.glyph_reply.length);
+    CHECK(theme.prompt_padding == theme.user_padding && theme.user_padding == theme.answer_padding);
+    CHECK(theme.spinner_fragments && theme.spinner_summaries);
+    CHECK(theme.prompt_command == 0x657cf2);
+    CHECK(theme.done_rules && !theme.done_fade);
+    char label[128];
+    const char *summary = "Previous part\n\n**Checking the loop**\n\n";
+    fragment_summary(label, 30, summary, strlen(summary));
+    CHECK(strcmp(label, "Checking the loop") == 0);
+    fragment_summary(label, 8, "Checking the loop", 17);
+    CHECK(strcmp(label, "…loop") == 0);
+    fragment_summary(label, 1, "abc", 3);
+    CHECK(strcmp(label, "…") == 0);
+    Cell cells[24] = {};
+    fragment_draw(cells, 23, &theme, "", 240, 0);
+    CHECK(cells[0].style.fg == theme.spinner && cells[1].style.fg == theme.spinner);
+    CHECK(cells[0].codepoint && cells[1].codepoint && !cells[2].codepoint && !cells[3].codepoint);
+    fragment_draw(cells, 23, &theme, "", 800, 0);
+    const char *line = "Checking the loop";
+    Cell incoming[24] = {};
+    fragment_draw(incoming, 23, &theme, line, 0, 800);
+    CHECK(incoming[0].codepoint == cells[0].codepoint && incoming[1].codepoint == cells[1].codepoint);
+    CHECK(!incoming[2].codepoint);
+    fragment_draw(incoming, 23, &theme, line, 40, 800);
+    fragment_draw(cells, 23, &theme, "", 840, 0);
+    CHECK(incoming[0].codepoint == 'C' && incoming[1].codepoint == cells[1].codepoint);
+    CHECK(incoming[2].codepoint && !incoming[3].codepoint);
+    fragment_draw(incoming, 23, &theme, line, 680, 800);
+    CHECK(incoming[0].codepoint == 'C' && incoming[16].codepoint == 'p');
+    fragment_draw(incoming, 23, &theme, line, 920, 800);
+    CHECK(incoming[0].style.fg == theme.spinner_pulse && (incoming[0].style.flags & STYLE_BOLD));
+    CHECK(incoming[0].codepoint == 'C' && incoming[1].codepoint == 'h');
+    fragment_draw(incoming, 23, &theme, line, 1160, 800);
+    CHECK(incoming[2].style.fg == theme.spinner_pulse);
+    for (int i = 0; line[i]; i++) {
+        CHECK(incoming[i].codepoint == (uint32_t)line[i]);
+    }
+    memset(cells, 0, sizeof cells);
+    fragment_draw(cells, 23, &theme, line, 0, 0);
+    CHECK(cells[0].codepoint == '0' && cells[1].codepoint == 'B' && !cells[2].codepoint);
+    fragment_draw(cells, 23, &theme, line, 5465, 0);
+    CHECK(cells[0].codepoint == 'C' && cells[16].codepoint == 'p' && !cells[17].codepoint);
+    Rows still, sweep;
+    rows_init(&still, 90);
+    rows_init(&sweep, 90);
+    int interval = 0;
+    WelcomeFrame frame = {.centring = 1000, .available_rows = 22, .interval_ms = &interval};
+    CHECK(transcript_welcome(&theme, nullptr, 0, "", nullptr, 0, frame, &still));
+    CHECK(still.count == 15 && interval == 50);
+    // The 68-column plate starts at 11, with four blank cells before the P.
+    CHECK(rows_at(&still, 4)[14].codepoint == ' ' && rows_at(&still, 4)[15].codepoint == 0x28e0);
+    frame.elapsed_ms = 1580;
+    CHECK(transcript_welcome(&theme, nullptr, 0, "", nullptr, 0, frame, &sweep));
+    CHECK(sweep.count == still.count);
+    int changed = 0;
+    for (int y = 0; y < still.count; y++) {
+        for (int x = 0; x < 90; x++) {
+            Cell a = rows_at(&still, y)[x];
+            Cell b = rows_at(&sweep, y)[x];
+            CHECK(a.codepoint == b.codepoint);
+            if (a.style.fg != b.style.fg) changed++;
+        }
+    }
+    CHECK(changed > 20);
+    CHECK(rows_at(&still, 4)[15].style.fg == theme.accent);
+    for (int ms = 4750; ms <= 9500; ms += 4750) {
+        rows_clear(&sweep, 90);
+        frame.elapsed_ms = ms;
+        interval = 50;
+        CHECK(transcript_welcome(&theme, nullptr, 0, "", nullptr, 0, frame, &sweep));
+        CHECK(interval == 0 && rows_at(&sweep, 4)[15].style.fg == theme.art_color);
+    }
+    rows_free(&still);
+    rows_free(&sweep);
     theme_free(&theme);
     Buf notice;
     buf_init(&notice, 4096);
@@ -2868,6 +3061,35 @@ static void test_board(void)
     CHECK(!board_input(&board, &esc, nullptr) && board.selected == 0 && board.folded[1]);
     CHECK(!board_input(&board, &enter, nullptr) && !board.folded[1]);
     CHECK(board_input(&board, &enter, nullptr));
+
+    // A refresh inserts a row above the selection. Keep it under the
+    // cursor, then allow an upward keypress without scrolling the list.
+    ChatSummary list[16] = {};
+    ChatState idle[16] = {};
+    for (int i = 0; i < 16; i++) {
+        snprintf(list[i].id, sizeof list[i].id, "chat-%d", i);
+        idle[i] = CHAT_IDLE;
+    }
+    board = (Board){.chats = list + 1, .states = idle, .count = 15, .selected = 6};
+    Theme theme = builtin_theme();
+    Screen screen;
+    screen_init(&screen);
+    CHECK(screen_resize(&screen, 12, 80));
+    board_draw(&board, &screen, &theme);
+    size_t first = board.first_row;
+    size_t cursor = board.cursor_row;
+    CHECK(first > 0 && cursor > 0);
+    board.chats = list;
+    board.count++;
+    board.selected++;
+    board_draw(&board, &screen, &theme);
+    CHECK(board.first_row == first + 1 && board.cursor_row == cursor);
+    Key up = {.kind = KEY_UP};
+    CHECK(!board_input(&board, &up, nullptr));
+    board_draw(&board, &screen, &theme);
+    CHECK(board.first_row == first + 1 && board.cursor_row == cursor - 1);
+    screen_free(&screen);
+    theme_free(&theme);
 }
 
 static void test_bindings(void)
@@ -3566,6 +3788,7 @@ int main(int argc, char **argv)
     test_video_context();
     test_theme();
     test_motion();
+    test_theme_effects();
     test_prompt_publication();
     test_events();
     test_chat_refresh();

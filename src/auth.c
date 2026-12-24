@@ -1,5 +1,6 @@
 #include "auth.h"
 
+#include "clipboard.h"
 #include "http.h"
 #include "json.h"
 #include "util.h"
@@ -8,7 +9,9 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
+#include <termios.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
@@ -514,18 +517,32 @@ static CallbackResult handle_callback(int client, const char *expected_state, ch
     return CALLBACK_CODE;
 }
 
+// Login uses the normal terminal, not the chat's alternate screen.
+static struct termios login_mode;
+
+static void restore_login_tty(int sig)
+{
+    tcsetattr(STDIN_FILENO, TCSANOW, &login_mode);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 // Waits for the browser to come back with a code. Returns false on failure or timeout.
-static bool wait_for_code(int listener, const char *state, char *code, size_t code_size)
+static bool wait_for_code(int listener, const char *state, char *code, size_t code_size, const Buf *link)
 {
     long long deadline = monotonic_ms() + login_timeout_ms;
+    struct pollfd wait[] = {{listener, POLLIN, 0}, {-1, POLLIN, 0}};
+    if (link) {
+        wait[1].fd = STDIN_FILENO;
+        fprintf(stderr, "[c] Copy sign-in link   Ctrl-C Cancel\n");
+    }
     while (true) {
         long long remaining = deadline - monotonic_ms();
         if (remaining <= 0) {
             report("gave up waiting for the browser after %d minutes", login_timeout_ms / 60000);
             return false;
         }
-        struct pollfd wait = {listener, POLLIN, 0};
-        int ready = poll(&wait, 1, (int)remaining);
+        int ready = poll(wait, 2, (int)remaining);
         if (ready < 0 && errno == EINTR) {
             continue;
         }
@@ -534,6 +551,19 @@ static bool wait_for_code(int listener, const char *state, char *code, size_t co
             return false;
         }
         if (ready == 0) {
+            continue;
+        }
+        if (!wait[0].revents) {
+            char key;
+            if (!(wait[1].revents & POLLIN) || read(STDIN_FILENO, &key, 1) != 1) {
+                wait[1].fd = -1;
+            } else if (key == 'c' || key == 'C') {
+                if (clipboard_copy(link->data, link->length)) {
+                    fprintf(stderr, "Sign-in link copied.\n");
+                } else {
+                    fprintf(stderr, "Could not copy with wl-copy. Select the link above instead.\n");
+                }
+            }
             continue;
         }
         int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
@@ -632,10 +662,35 @@ bool auth_login(void)
     }
     fprintf(stderr, "Open this link to sign in with your ChatGPT account:\n\n  %s\n\n", url.data);
     open_browser(url.data);
-    buf_free(&url);
-
+    const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
+    struct sigaction saved[sizeof signals / sizeof signals[0]];
+    size_t installed = 0;
+    const Buf *link = nullptr;
+    if (isatty(STDERR_FILENO) && tcgetattr(STDIN_FILENO, &login_mode) == 0) {
+        struct sigaction action = {.sa_handler = restore_login_tty};
+        sigemptyset(&action.sa_mask);
+        while (installed < sizeof signals / sizeof signals[0] &&
+               sigaction(signals[installed], &action, &saved[installed]) == 0) {
+            installed++;
+        }
+        struct termios mode = login_mode;
+        mode.c_lflag &= ~(ICANON | ECHO);
+        mode.c_cc[VMIN] = 1;
+        mode.c_cc[VTIME] = 0;
+        if (installed == sizeof signals / sizeof signals[0] && tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0) {
+            link = &url;
+        }
+    }
     char code[2048];
-    bool ok = wait_for_code(listener, state, code, sizeof code);
+    bool ok = wait_for_code(listener, state, code, sizeof code, link);
+    if (link) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &login_mode);
+    }
+    while (installed) {
+        installed--;
+        sigaction(signals[installed], &saved[installed], nullptr);
+    }
+    buf_free(&url);
     close(listener);
     if (!ok) {
         return false;

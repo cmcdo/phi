@@ -31,6 +31,8 @@ typedef enum {
     EVENT_NOTICE,
     // Compaction began: the model is writing a summary of the chat.
     EVENT_COMPACTING,
+    // Only the UI that submitted this token may act on it, after RUN_DONE.
+    EVENT_RESTART,
 } EventKind;
 
 typedef struct {

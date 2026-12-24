@@ -27,6 +27,7 @@ typedef enum {
     WORK_PROMPT,
     WORK_STEER,
     WORK_COMPACT,
+    WORK_EXTENSION, // explicit window mode; never steering or an ordinary prompt
 } WorkKind;
 
 constexpr size_t max_work_images = 16;
@@ -36,6 +37,7 @@ typedef struct {
     // The prompt, or what a compaction's summary should attend to.
     const char *text;
     // The model and effort to use, recorded in the chat as it starts.
+    // WORK_EXTENSION may pass two empty strings to inherit at delivery.
     const char *model;
     const char *effort;
     // Absolute paths.
@@ -51,6 +53,11 @@ typedef struct {
 // Like runner_send, but offer retraction only if this starts an idle chat.
 [[nodiscard]] bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered);
 [[nodiscard]] bool runner_retract(const char *id, const char *token);
+
+// Preview pending steering in submission order. Recall removes just the
+// displayed token, and only if the editor can take its complete text.
+[[nodiscard]] bool runner_pending_steering(const char *id, Buf *text, Buf *latest);
+[[nodiscard]] bool runner_recall_steering(const char *id, const char *token, Buf *text);
 
 // Worker only, after a batch of tools. Ordinary follow-ups stay queued.
 [[nodiscard]] bool runner_take_steering(const char *id, Buf *text);

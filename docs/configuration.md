@@ -43,6 +43,14 @@ may already have reached the provider. Queued messages and steering sent
 during another turn are separate. After output starts, `Esc` in normal mode
 or `Ctrl-C` stops the turn as usual.
 
+While Phi is working, Enter sends text as steering for the next request.
+Pending steering appears above the composer. In insert mode with an empty
+composer and no attachments, press `↑` to take back the newest pending
+steer. It leaves the queue immediately. Edit and press Enter to send it
+again, or clear the draft to discard it. After the runner takes a steer,
+it appears in the transcript and you can send a correction instead.
+`/queue` messages wait for a separate turn and are not recalled by `↑`.
+
 Drag to select transcript text. Hold at the top or bottom edge to scroll,
 move back inside to pause, and release to copy the entire selection.
 
@@ -88,6 +96,16 @@ The shell lasts only until it exits or Phi quits or restarts.
 Terminal support is optional. Build Soot's `build/libsoot-core.a` in `~/soot`
 then `/restart`, or use `make SOOT_DIR=/path/to/soot`. `make SOOT_CORE=`
 builds without the terminal.
+
+## Asking Phi to restart
+
+You can ask “restart Phi” in a non-temporary chat. Phi can also request a
+restart after testing changes to Phi itself that need a restart to take effect.
+The `restart` tool asks only the window that submitted the prompt to run
+`/restart` after a successful final reply. The normal build and startup checks still apply. The tool cannot
+see their result in the same turn. Switching chats, typing a draft, or keeping
+a shell alive (even hidden) can prevent the restart. Use `/restart` yourself
+when ready. Reopening a chat never replays a request.
 
 ## Extensions
 

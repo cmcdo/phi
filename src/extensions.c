@@ -11,6 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+void extensions_style_row(Cell *cells, int columns)
+{
+    for (size_t i = 0; extensions[i]; i++) {
+        if (extensions[i]->style_row) {
+            extensions[i]->style_row(cells, columns);
+        }
+    }
+}
+
 unsigned short extensions_local_port(const char *model)
 {
     for (size_t i = 0; extensions[i]; i++) {
@@ -185,12 +194,24 @@ static bool contains(const char *tools, const char *name, bool *found)
     return true;
 }
 
+// Handled in the worker's agent loop, not by an extension. Add it to
+// the request only, including for chats created before the tool existed.
+static const ExtensionTool restart_tool = {
+    .name = "restart",
+    .description = "Request /restart in this Phi window after your final reply. Rebuilds and checks Phi, "
+                   "then reopens this chat. Use when asked, or after testing changes to Phi itself "
+                   "that need a restart to take effect. Tell the user when requesting a restart. "
+                   "A draft, open shell or switched chat prevents restart. Do not claim it already ran.",
+    .parameters = "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}",
+};
+
 static bool add_tool(Buf *tools, const ExtensionTool *tool)
 {
     const char *name = tool->name;
     if (name == nullptr || *name == '\0' || strlen(name) > 64 ||
         name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")] != '\0' ||
-        tool->description == nullptr || tool->parameters == nullptr || tool->run == nullptr ||
+        tool->description == nullptr || tool->parameters == nullptr ||
+        (tool != &restart_tool && (!tool->run || !strcmp(name, restart_tool.name))) ||
         strpbrk(tool->parameters, "\r\n") != nullptr) {
         report("invalid extension tool (check name, description, single-line parameters and run)");
         return false;
@@ -318,11 +339,34 @@ bool extensions_run(const char *name, const JsonDoc *arguments, const char *cwd,
 const Extension *extensions_command_at(size_t index)
 {
     for (size_t i = 0; extensions[i]; i++) {
-        if (extensions[i]->command.name && extensions[i]->command_run && index-- == 0) {
+        const Extension *ext = extensions[i];
+        if (ext->command.name && (ext->command_run || (ext->mode_command && ext->mode_run)) && index-- == 0) {
             return extensions[i];
         }
     }
     return nullptr;
+}
+
+// The queue keeps the command, a one-line state snapshot and the user's
+// verbatim text together. A missing handler must not become a normal prompt.
+bool extensions_work(Chat *chat, char *payload, Events *events)
+{
+    char *state = strchr(payload, '\n');
+    char *text = state ? strchr(state + 1, '\n') : nullptr;
+    if (!text || (size_t)(text - state) > sizeof ((ExtensionMode *)0)->state) {
+        report("invalid extension work");
+        return false;
+    }
+    *state++ = '\0';
+    *text++ = '\0';
+    const Extension *ext;
+    for (size_t i = 0; (ext = extensions_command_at(i)); i++) {
+        if (strcmp(payload, ext->command.name) != 0) continue;
+        if (!ext->mode_run) break;
+        return ext->mode_run(chat, state, text, events);
+    }
+    report("this build has no handler for queued extension work");
+    return false;
 }
 
 bool extensions_prompt(Chat *chat, const char *text, Buf *context)
@@ -340,6 +384,10 @@ bool extensions_prompt(Chat *chat, const char *text, Buf *context)
         for (size_t j = 0; j < ext->tool_count; j++) {
             if (!add_tool(tools, &ext->tools[j])) return false;
         }
+    }
+    if (chat->can_restart) {
+        if (!tools->length && !buf_append(tools, chat->tools_json.data, chat->tools_json.length)) return false;
+        if (!add_tool(tools, &restart_tool)) return false;
     }
     return true;
 }
