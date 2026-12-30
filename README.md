@@ -18,9 +18,8 @@ Phi is a minimal coding agent harness written in C.
 
 In Phi, we completely copy Pi's core philosophy. We stay out of the agents way, YOLO by default,
 minimal core agent tools, we 
-leave it to the user to implement their desired features. One departure from this rule, 
-is that we ship with a Claude-code style agents menu, but otherwise 
-we stick to minimalism and malleability.
+leave it to the user to implement their desired features.
+we stick to minimalism and malleability, as defined in Pi.
 
 Pi had the correct idea of a 
 program that is aware of its own implementation, 
