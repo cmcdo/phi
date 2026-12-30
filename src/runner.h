@@ -52,6 +52,9 @@ typedef struct {
 // shares that turn's run record instead of having a separate one.
 [[nodiscard]] bool runner_send(const char *id, const Work *work, char *token, size_t token_size);
 
+// CLI send: decide under the queue lock whether this prompt should steer.
+[[nodiscard]] bool runner_send_prompt(const char *id, const Work *work, bool overrides, char *token, size_t token_size);
+
 // Like runner_send, but offer retraction only if this starts an idle chat.
 [[nodiscard]] bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered);
 [[nodiscard]] bool runner_retract(const char *id, const char *token);

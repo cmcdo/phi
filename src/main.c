@@ -1,13 +1,13 @@
 // Phi: a terminal coding agent.
 
 #include "agent.h"
-#include "video.h"
 #include "auth.h"
 #include "chat.h"
 #include "events.h"
 #include "extensions.h"
 #include "jobs.h"
 #include "models.h"
+#include "rc.h"
 #include "runner.h"
 #include "screen.h"
 #include "term.h"
@@ -39,7 +39,8 @@ static void print_usage(FILE *stream)
             "  phi -p PROMPT [options]         run one prompt without the UI and print the answer\n"
             "  phi --resume ID -p PROMPT       continue a chat without the UI\n"
             "  phi --bg PROMPT [options]       start a chat in the background and print its id\n"
-            "  phi send ID PROMPT [--image F]  give a chat its next prompt (queued while it works)\n"
+            "  phi send ID PROMPT              steer a busy chat or start a turn if idle\n"
+            "  phi queue ID PROMPT [--image F] give a chat a separate turn after current work\n"
             "  phi stop ID                     stop what a chat is doing\n"
             "  phi ls                          list the chats\n"
             "  phi login                       sign in with a ChatGPT account\n"
@@ -49,7 +50,6 @@ static void print_usage(FILE *stream)
             "\n"
             "options:\n"
             "  --image FILE  attach a PNG, JPEG, GIF or WebP image to the prompt (repeatable)\n"
-            "  --video FILE  attach a local recording (gpt-6.3-astra)\n"
             "  --model M     default %s\n"
             "  --effort E    default %s\n",
             default_model, default_effort);
@@ -64,7 +64,6 @@ typedef struct {
     const char *model;
     const char *effort;
     const char *images[max_prompt_images];
-    bool video[max_prompt_images];
     size_t image_count;
 } Options;
 
@@ -95,12 +94,11 @@ static bool parse_options(int argc, char **argv, int index, Options *options)
             options->model = value;
         } else if (strcmp(option, "--effort") == 0) {
             options->effort = value;
-        } else if (strcmp(option, "--image") == 0 || strcmp(option, "--video") == 0) {
+        } else if (strcmp(option, "--image") == 0) {
             if (options->image_count == max_prompt_images) {
                 report("at most %zu attachments can go with one prompt", max_prompt_images);
                 return false;
             }
-            options->video[options->image_count] = strcmp(option, "--video") == 0;
             options->images[options->image_count] = value;
             options->image_count++;
         } else {
@@ -110,7 +108,7 @@ static bool parse_options(int argc, char **argv, int index, Options *options)
         index += 2;
     }
     if (options->prompt == nullptr && options->image_count > 0) {
-        report("attachments need a prompt; in Phi, use /image FILE or /video FILE");
+        report("attachments need a prompt (-p or --bg)");
         return false;
     }
     if (options->temporary && (options->prompt != nullptr || options->resume_id != nullptr)) {
@@ -141,10 +139,6 @@ static bool absolute_images(const Options *options, AbsolutePaths *out)
             report("%s: %s", options->images[i], strerror(errno));
             return false;
         }
-        if (options->video[i] && !video_tag_path(out->paths[i], sizeof out->paths[i])) {
-            report("video path too long");
-            return false;
-        }
         out->list[i] = out->paths[i];
         out->count++;
     }
@@ -153,7 +147,7 @@ static bool absolute_images(const Options *options, AbsolutePaths *out)
 
 // Sends the prompt to chat id, with the model and effort given, else the
 // chat's own.
-static bool send_prompt(const char *id, const Options *options, char *token, size_t token_size)
+static bool send_prompt(const char *id, const Options *options, bool steer, char *token, size_t token_size)
 {
     Chat chat;
     if (!chat_open(&chat, id)) {
@@ -183,7 +177,12 @@ static bool send_prompt(const char *id, const Options *options, char *token, siz
     bool ok = absolute_images(options, images);
     if (ok) {
         Work work = {WORK_PROMPT, options->prompt, model, effort, images->list, images->count};
-        ok = runner_send(id, &work, token, token_size);
+        if (steer) {
+            bool overrides = options->model != nullptr || options->effort != nullptr;
+            ok = runner_send_prompt(id, &work, overrides, token, token_size);
+        } else {
+            ok = runner_send(id, &work, token, token_size);
+        }
     }
     free(images);
     return ok;
@@ -358,7 +357,7 @@ static int run_prompt(const Options *options)
         return 1;
     }
     char token[32];
-    if (!send_prompt(id, options, token, sizeof token)) {
+    if (!send_prompt(id, options, false, token, sizeof token)) {
         return 1;
     }
     if (options->background) {
@@ -504,7 +503,7 @@ int main(int argc, char **argv)
     }
     Options options;
     memset(&options, 0, sizeof options);
-    if (argc >= 4 && strcmp(argv[1], "send") == 0) {
+    if (argc >= 4 && (!strcmp(argv[1], "send") || !strcmp(argv[1], "queue"))) {
         options.resume_id = argv[2];
         options.prompt = argv[3];
         if (!parse_options(argc, argv, 4, &options)) {
@@ -512,7 +511,7 @@ int main(int argc, char **argv)
             return 2;
         }
         char token[32];
-        if (!send_prompt(options.resume_id, &options, token, sizeof token)) {
+        if (!send_prompt(options.resume_id, &options, !strcmp(argv[1], "send"), token, sizeof token)) {
             return 1;
         }
         return 0;
@@ -534,5 +533,7 @@ int main(int argc, char **argv)
         }
         return run_prompt(&options);
     }
+    long long max_rounds;
+    if (check_only && !rc_max_rounds(&max_rounds)) return 1;
     return open_ui(&options, board, check_only);
 }

@@ -1,5 +1,4 @@
 #include "chat.h"
-#include "video.h"
 
 #include "jobs.h"
 #include "json.h"
@@ -23,6 +22,8 @@ constexpr size_t max_cwd_bytes = 4096;
 constexpr size_t max_instructions_bytes = 256 * 1024;
 constexpr size_t max_line_bytes = 64 * 1024 * 1024;
 constexpr char image_marker[] = "\"image_url\":\"phi-image:";
+// Legacy saved attachments: preserve branch links and replay without a decoder.
+constexpr char legacy_video[] = "{\"type\":\"input_video_reference\",\"execution\":\"client\",\"video_id\":\"";
 constexpr char audio_marker[] = "\"audio_url\":\"phi-image:";
 static_assert(sizeof image_marker == sizeof audio_marker);
 
@@ -373,7 +374,7 @@ static bool remember_item(Chat *chat, const char *json, size_t length, bool summ
         span->diff_bytes = (unsigned)diff->length;
     }
     span->has_image = next_media(json, length) != nullptr ||
-                      memmem(json, length, VIDEO_REF, sizeof VIDEO_REF - 1) != nullptr;
+                      memmem(json, length, legacy_video, sizeof legacy_video - 1) != nullptr;
     span->summary = summary;
     pair_result(chat, json, length);
     if (summary) {
@@ -756,12 +757,12 @@ static bool branch_images(const Chat *source, const Chat *branch, const char *it
     const char *end = item + length;
     const char *p = item;
     while (p < end) {
-        const char *video = memmem(p, (size_t)(end - p), VIDEO_REF, sizeof VIDEO_REF - 1);
+        const char *video = memmem(p, (size_t)(end - p), legacy_video, sizeof legacy_video - 1);
         p = next_media(p, (size_t)(end - p));
         bool binding = video && (!p || video < p);
         if (binding) p = video;
         if (p == nullptr) break;
-        const char *name = p + (binding ? sizeof VIDEO_REF : sizeof image_marker) - 1;
+        const char *name = p + (binding ? sizeof legacy_video : sizeof image_marker) - 1;
         p = memchr(name, '"', (size_t)(end - name));
         if (!p) return false;
         if (binding) {
@@ -1080,10 +1081,10 @@ bool chat_write_item(const Chat *chat, size_t index, HttpSink *sink)
         const char *marker = next_media(json + position, length - position);
         // Project saved video bindings as text only on the Codex wire. Never
         // change the stored message or expose the local recording path.
-        if (sink && !video_native(chat)) {
-            const char *ref = memmem(json + position, length - position, VIDEO_REF, sizeof VIDEO_REF - 1);
+        if (sink && strncmp(chat->model.data, "local:", 6) != 0) {
+            const char *ref = memmem(json + position, length - position, legacy_video, sizeof legacy_video - 1);
             if (ref && (!marker || ref < marker)) {
-                const char *id = ref + sizeof VIDEO_REF - 1;
+                const char *id = ref + sizeof legacy_video - 1;
                 if (json + length - id < 70 || memcmp(id + 64, ".vid\"}", 6) ||
                     strspn(id, "0123456789abcdef") != 64) return false;
                 if (!http_sink_write(sink, json + position, (size_t)(ref - (json + position))) ||
@@ -1110,41 +1111,6 @@ bool chat_write_item(const Chat *chat, size_t index, HttpSink *sink)
             return false;
         }
         position = (size_t)(name_end - json);
-    }
-    return true;
-}
-
-bool chat_media_budget(const Chat *chat, size_t *media, size_t *audio)
-{
-    *media = 512 * 1024 * 1024 - 1;
-    *audio = 64 * 1024 * 1024 - 1;
-    for (size_t i = chat->context_start; i < chat->count; i++) {
-        if (!chat->spans[i].has_image) continue;
-        size_t length;
-        const char *start = chat_item(chat, i, &length);
-        if (!start) return false;
-        const char *end = start + length;
-        const char *p = start;
-        while ((p = next_media(p, (size_t)(end - p))) != nullptr) {
-            const char *name = p + sizeof image_marker - 1;
-            p = memchr(name, '"', (size_t)(end - name));
-            if (!p) return false;
-            const char *mime = mime_for_name(name, (size_t)(p - name));
-            if (!mime) return false;
-            char path[4200];
-            snprintf(path, sizeof path, "%s/%.*s", chat->images_dir, (int)(p - name), name);
-            struct stat st;
-            if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-                (size_t)st.st_size > max_image_bytes) return false;
-            size_t bytes = (size_t)st.st_size;
-            size_t url = 32 + ((bytes + 2) / 3) * 4;
-            if (url > *media) return false;
-            *media -= url;
-            if (!strcmp(mime, "audio/wav")) {
-                if (bytes > *audio) return false;
-                *audio -= bytes;
-            }
-        }
     }
     return true;
 }

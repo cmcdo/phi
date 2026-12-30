@@ -1,4 +1,5 @@
 #include "test.h"
+#include "agent.h"
 #include "events.h"
 #include "runner.h"
 
@@ -106,6 +107,25 @@ void test_branch_and_steer(void)
     buf_free(&latest);
     buf_free(&draft);
     buf_free(&steering);
+    // A progress message is not the numbered reply the user is referring to.
+    Buf notes;
+    buf_init(&notes, 32768);
+    CHECK(chat_append_summary(&parent, summary, strlen(summary)));
+    CHECK(agent_append_reply_context(&parent, &notes) && !notes.length);
+    add_item(&parent, "{\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":["
+                      "{\"type\":\"output_text\",\"text\":\"1. Review\\n\"},{\"type\":\"output_text\",\"text\":\"2. Merge\"}]}");
+    add_item(&parent, "{\"role\":\"user\",\"content\":\"Do 1\"}");
+    add_item(&parent, "{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"Earlier update\"}");
+    add_item(&parent, "{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"Checking now\"}");
+    add_item(&parent, "{\"type\":\"reasoning\",\"summary\":[]}");
+    CHECK(agent_append_reply_context(&parent, &notes));
+    CHECK(text_is(&notes, "\n\nYour last reply (before the latest user message):\n1. Review\n2. Merge"
+                          "\n\nYour last progress update (after the latest user message):\nChecking now"));
+    buf_clear(&notes);
+    add_item(&parent, "{\"role\":\"assistant\",\"content\":\"Reviewed\"}");
+    CHECK(agent_append_reply_context(&parent, &notes));
+    CHECK(text_is(&notes, "\n\nYour last reply (after the latest user message):\nReviewed"));
+    buf_free(&notes);
     chat_close(&parent);
 }
 
@@ -155,10 +175,24 @@ void test_runner_lifetime(void)
     CHECK(!runner_retract(id, token));
     CHECK(wait_runner(id, false, &state));
     CHECK(chat_refresh(&chat) && chat.file_bytes == before && chat.run_count == 0);
-    CHECK(runner_send(id, &work, token, sizeof token));
+    CHECK(runner_send_prompt(id, &work, false, token, sizeof token));
     CHECK(!runner_retract(id, token));
     CHECK(wait_runner(id, true, &state));
     CHECK(strcmp(state.token, token) == 0);
+    Work correction = {WORK_PROMPT, "change course", "m", "low", nullptr, 0};
+    char sent[32];
+    CHECK(!runner_send_prompt(id, &work, false, sent, sizeof sent));
+    CHECK(!runner_send_prompt(id, &correction, true, sent, sizeof sent));
+    CHECK(runner_send_prompt(id, &correction, false, sent, sizeof sent));
+    Buf pending, latest;
+    buf_init(&pending, 4096);
+    buf_init(&latest, 4096);
+    CHECK(runner_pending_steering(id, &pending, &latest));
+    CHECK(text_is(&pending, "change course") && text_is(&latest, sent));
+    CHECK(runner_recall_steering(id, sent, &pending));
+    CHECK(!runner_has_queued(id));
+    buf_free(&pending);
+    buf_free(&latest);
     CHECK(!runner_stop(id, "other-token"));
     CHECK(runner_state(id, &state) && state.working);
     CHECK(runner_stop(id, token));

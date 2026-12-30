@@ -196,9 +196,19 @@ an error.
 | `tool.title` | template for a call's title: `{name}`, `{Name}` (capitalised, underscores as spaces: `Apply patch`), `{detail}` (the command, the path, the files of a patch, the job, or for other tools their first text argument) | `{Name}  {detail}` |
 | `tool.title.NAME` | the title for one tool, e.g. `tool.title.bash "$ {detail}"` | |
 | `tool.output_rows` | the last rows of output shown, 0–20 (0 hides all) | 1 |
-| `tool.compact` | group successful reads, writes, patches without previews and shell commands into a count; show each background job and its polls at the original start; `off` for individual calls | on |
+| `tool.compact` | group successful reads and shell commands, counting failures; keep file changes and jobs separate; `off` for individual calls | on |
 | `tool.hide_output` | *list*: tools whose output is not shown | |
 | `thinking` | show the model's reasoning summaries | off |
+
+In compact mode, click a summary to inspect the commands and their exit codes.
+File changes made with `write`, `edit` and `apply_patch` keep their own titles.
+Where a preview was recorded, the title includes line counts; click to see the
+preview. Shell commands are not treated as evidence of which files changed.
+Successful jobs show their duration, not their last log line. Click to see
+the command and output. Ctrl-O switches between compact and expanded views.
+
+Compaction summaries start folded in the transcript. Click one to open or
+close it. Folding doesn't change what the model sees.
 
 The leading tool dot changes colour on completion. Themes can also set
 `glyph.ok` or `glyph.fail` for an extra mark at the right.
@@ -215,7 +225,7 @@ it took stays at the left: `12s`, or with words, `Baked for 12s`.
 | key | | built in |
 |-----|-|----------|
 | `spinner.frames` | the frames, one character each | `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` |
-| `spinner.summaries` | Decode the latest provider summary through Fragments. It stays through tools and streaming until replaced or the turn ends. On in Inscription; `thinking` separately controls transcript visibility. | off |
+| `spinner.summaries` | The hex pair sweeps back between summary lines and after a tool action. Actions appear immediately. While an answer streams, only the pair and optional timer remain. On in Inscription; `thinking` separately controls transcript visibility. | off |
 | `spinner.fragments` | `on` shows two changing hex digits in `spinner` colour. The pair travels right, revealing each new summary behind it. With `spinner.pulse`, a highlight moves across the intact text at one column per three intervals (on in Inscription) | off |
 | `spinner.interval` | milliseconds per frame, 16–5000 | 80 |
 | `spinner.word` | *list*: words; each turn starts at a random one | none |

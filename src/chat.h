@@ -238,9 +238,6 @@ void chat_trim_history(const Chat *chat, unsigned focus);
 [[nodiscard]] bool chat_write_item(const Chat *chat, size_t index, HttpSink *sink);
 // Warn about inaccessible live attachments without preventing a resume.
 void chat_check_images(const Chat *chat);
-// Remaining inline URL bytes and decoded audio bytes, including replay.
-[[nodiscard]] bool chat_media_budget(const Chat *chat, size_t *media, size_t *audio);
-
 // Copies an image file into the chat's images folder. Accepts PNG, JPEG,
 // GIF and WebP up to max_image_bytes. On failure, reason says why in words
 // fit for the model or the user.

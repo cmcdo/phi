@@ -11,6 +11,19 @@ export XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config"
 mkdir extensions/note
 cat > extensions/note/note.c <<'C'
 #include "extensions.h"
+#include <string.h>
+static bool before_tool(const Chat *chat, const char *name, const JsonDoc *args)
+{
+    (void)chat;
+    if (!strcmp(name, "write")) return !json_string_is(args, json_get(args, 0, "path"), "blocked");
+    return strcmp(name, "restart") && strcmp(name, "place");
+}
+static bool compact(const Chat *chat, const char *focus, Buf *summary)
+{
+    if (!strcmp(focus, "abort")) return false;
+    if (!strcmp(focus, "default")) return true;
+    return buf_appendf(summary, "Custom notes: %s (%zu items)", focus, chat->count - chat->context_start);
+}
 static bool note(const char *cwd, Buf *instructions)
 {
     (void)cwd;
@@ -43,6 +56,7 @@ static const ExtensionTool tools[] = {{"read_note", "Read", "{\"type\":\"object\
 const Extension extension_note = {.local_model = "demo", .local_port = 8080,
     .local_context_window = 250112,
     .instructions = note, .widget = &stamp, .prompt = prompt,
+    .before_tool = before_tool, .compact = compact,
     .tools = tools, .tool_count = 1, .tools_active = active};
 C
 cat > tests/unit.c <<'C'
@@ -51,8 +65,32 @@ cat > tests/unit.c <<'C'
 #include "transcript.h"
 #include "tools.h"
 #include <assert.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+
+// Drive the actual agent loop without a server or credentials.
+bool __wrap_codex_turn(Chat *chat, Events *events)
+{
+    (void)events;
+    static int round;
+    if (round++) return true;
+    const char *calls[] = {
+        "{\"type\":\"function_call\",\"name\":\"write\",\"call_id\":\"a\",\"arguments\":\"{\\\"path\\\":\\\"blocked\\\",\\\"content\\\":\\\"x\\\"}\"}",
+        "{\"type\":\"function_call\",\"name\":\"restart\",\"call_id\":\"b\",\"arguments\":\"{}\"}",
+        "{\"type\":\"function_call\",\"name\":\"place\",\"arguments\":\"{}\",\"call_id\":\"c\"}",
+        "{\"type\":\"function_call\",\"name\":\"read_note\",\"call_id\":\"d\",\"arguments\":\"{}\"}",
+    };
+    for (size_t i = 0; i < 4; i++) assert(chat_append_item(chat, calls[i], strlen(calls[i])));
+    return true;
+}
+
+bool __wrap_codex_ask(Chat *chat, const char *question, Events *events, Buf *answer)
+{
+    (void)chat; (void)events;
+    assert(strstr(question, "default"));
+    return buf_append_str(answer, "ordinary notes");
+}
 
 int main(int argc, char **argv)
 {
@@ -91,9 +129,16 @@ int main(int argc, char **argv)
     rows_free(&rows);
     theme_free(&theme);
     if (argc == 1) {
+        assert(agent_new_chat(&chat, "test", "low", true));
+        assert(!strstr(chat.instructions_json.data, "board tool"));
+        chat_close(&chat);
         if (!agent_new_chat(&chat, "test", "low", false)) {
             return 1;
         }
+        assert(strstr(chat.instructions_json.data, "coding assistant running inside Phi"));
+        assert(strstr(chat.instructions_json.data, "board tool"));
+        assert(strstr(chat.instructions_json.data, "phi send ID"));
+        assert(strstr(chat.instructions_json.data, "phi queue ID"));
         assert(strstr(chat.instructions_json.data, "docs/agent.md"));
         assert(strstr(chat.instructions_json.data, "docs/extensions.md"));
         assert(strstr(chat.instructions_json.data, "src/extensions.h"));
@@ -109,7 +154,9 @@ int main(int argc, char **argv)
         assert(!strcmp(out.data, "prompt tool ran"));
         assert(!strstr(chat.tools_json.data, "read_note"));
         assert(extensions_prompt(&chat, "-", &out));
-        assert(!strcmp(chat_tools(&chat)->data, chat.tools_json.data));
+        assert(!strstr(chat_tools(&chat)->data, "read_note"));
+        assert(strstr(chat_tools(&chat)->data, "\"name\":\"board\""));
+        assert(!strstr(chat.tools_json.data, "\"name\":\"board\""));
         assert(tool_run("read_note", "{}", 2, chat.cwd.data, chat.id, chat_tools(&chat)->data, &out, &attach, nullptr));
         assert(strstr(out.data, "not available"));
         assert(!strstr(chat_tools(&chat)->data, "\"name\":\"restart\""));
@@ -119,11 +166,34 @@ int main(int argc, char **argv)
         assert(strstr(chat_tools(&chat)->data, "read_note"));
         assert(!strstr(chat.tools_json.data, "\"name\":\"restart\""));
         chat.can_restart = false;
+        chat.temporary = true;
         assert(extensions_prompt(&chat, "-", &out));
         assert(!strcmp(chat_tools(&chat)->data, chat.tools_json.data));
+        assert(tool_run("board", "{}", 2, chat.cwd.data, chat.id, chat_tools(&chat)->data, &out, &attach, nullptr));
+        assert(strstr(out.data, "error:"));
+        chat.temporary = false;
+        chat.can_restart = true;
+        Events events;
+        assert(events_init_file(&events, "test.events"));
+        assert(agent_run(&chat, "+", nullptr, 0, &events, nullptr));
+        assert(!chat.restart_requested && access("blocked", F_OK) != 0);
+        assert(chat.count == 9);
+        for (size_t i = 5; i < 9; i++) {
+            size_t length;
+            const char *item = chat_item(&chat, i, &length);
+            assert(memmem(item, length, i == 8 ? "prompt tool ran" : "denied", i == 8 ? 15 : 6));
+        }
+        assert(!agent_compact(&chat, "abort", &events) && !chat.context_start && chat.count == 9);
+        assert(agent_compact(&chat, "routes", &events) && chat.context_start == 9);
+        assert(strstr(chat.items.data, "Custom notes: routes (9 items)"));
+        assert(agent_compact(&chat, "default", &events) && chat.context_start == 10);
+        assert(strstr(chat.items.data, "ordinary notes"));
+        events_close(&events);
         puts(chat.id);
     } else {
         assert(chat_open(&chat, argv[1]));
+        assert(extensions_prompt(&chat, "-", &out));
+        assert(strstr(chat_tools(&chat)->data, "\"name\":\"board\""));
         assert(strstr(chat.instructions_json.data, "Frozen note."));
         assert(strstr(chat.tools_json.data, "\"place\""));
         assert(tool_run("place", "{}", 2, chat.cwd.data, chat.id, chat.tools_json.data, &out, &attach, nullptr));
@@ -138,6 +208,7 @@ int main(int argc, char **argv)
     buf_free(&attach);
 }
 C
+echo 'build/unit: LDLIBS += -Wl,--wrap=codex_turn,--wrap=codex_ask' >> Makefile
 make -s phi build/unit
 id=$(./build/unit)
 mkdir extensions/copy

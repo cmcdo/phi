@@ -53,7 +53,12 @@ void test_patch(void)
     buf_init(&output, 1024 * 1024);
 
     // Adding a file, folders and all.
-    CHECK(patch("*** Begin Patch\n*** Add File: p/new.txt\n+a\n+\n+b\n*** End Patch\n", &output));
+    Buf added;
+    buf_init(&added, max_diff_bytes);
+    const char create[] = "*** Begin Patch\n*** Add File: p/new.txt\n+a\n+\n+b\n*** End Patch\n";
+    CHECK(patch_apply(create, strlen(create), test_directory, &output, &added));
+    CHECK(text_is(&added, "+3 -0\n+1 a\n+2 \n+3 b\n"));
+    buf_free(&added);
     CHECK(contains(&output, "Success. Updated the following files:\nA p/new.txt"));
     CHECK(file_holds("p/new.txt", "a\n\nb\n"));
 

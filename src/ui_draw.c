@@ -1,6 +1,5 @@
 #include "ui_internal.h"
 #include "composer.h"
-#include "video.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,12 +193,36 @@ static bool collect_activity(Ui *ui, bool *have_after, BlockKind *after)
 {
     char text[704];
     ToolGroup group = ui->activity.group;
+    size_t end = ui->activity.result_end;
     transcript_activity(&ui->activity, text, sizeof text);
     if (text[0] == '\0') {
         return true;
     }
-    Block block = {BLOCK_TOOL_SUMMARY, text, strlen(text), 0, STATUS_NONE};
-    return collect_one(ui, &block, group, have_after, after);
+    // Expansion is keyed by the first call. Later calls join the same run,
+    // even when the first call is already open or Ctrl-O expanded everything.
+    ToolGroup override = transcript_expanded(&ui->activity, group.first);
+    bool toggled = override.end && !override.fold_output;
+    if (ui->theme.tool_compact != toggled) {
+        Block block = {BLOCK_TOOL_SUMMARY, text, strlen(text), 0, STATUS_NONE};
+        return collect_one(ui, &block, group, have_after, after);
+    }
+
+    // Replay just the group's calls and results. The block that ended the
+    // run may still borrow ui->scratch, so don't overwrite it here.
+    ToolActivity open = {.expanded = &group, .expanded_count = 1};
+    Buf scratch;
+    buf_init(&scratch, ui->scratch.limit_bytes);
+    bool ok = true;
+    if (end < group.end) end = group.end;
+    for (size_t i = end; ok && i > group.first; i--) {
+        Block block;
+        if (transcript_block(&ui->chat, i - 1, &ui->theme, &block, &scratch, &open) &&
+            open.visible.end == group.end && !open.visible.fold_output) {
+            ok = collect_one(ui, &block, group, have_after, after);
+        }
+    }
+    buf_free(&scratch);
+    return ok;
 }
 
 static bool collect_block(Ui *ui, const Block *block, bool *have_after, BlockKind *after)
@@ -403,11 +426,19 @@ static bool spinner_row(Ui *ui, BlockKind kind, long long elapsed_ms, const char
         }
         if (width > 0) {
             char line[4 * max_dimension + 1];
-            fragment_summary(line, width, word, strlen(word));
             long long wait_ms = 0;
-            if (word == ui->fragment && line[0]) {
+            if (word == ui->fragment) {
                 wait_ms = ui->fragment_wait_ms;
+                if (elapsed_ms < 0 && ui->fragment_rewind_ms) {
+                    word = ui->outgoing_fragment;
+                    // Reverse the edge, but keep the hex clock moving forward.
+                    if (elapsed_ms < -ui->fragment_rewind_ms) elapsed_ms = -ui->fragment_rewind_ms;
+                    long long rewind = -elapsed_ms * 4;
+                    wait_ms += elapsed_ms - rewind;
+                    elapsed_ms = rewind;
+                }
             }
+            fragment_summary(line, width, word, strlen(word));
             fragment_draw(rows_at(rows, 0) + column, width, theme, line, elapsed_ms, wait_ms);
         }
         return push_block(ui, kind, have_after, after);
@@ -497,6 +528,23 @@ static bool spinner_row(Ui *ui, BlockKind kind, long long elapsed_ms, const char
     return push_block(ui, kind, have_after, after);
 }
 
+// EVENT_TOOL_START begins with the tool name. Its arguments already
+// appear in the transcript; the status line only needs the current action.
+const char *ui_tool_action(const char *summary)
+{
+    static const struct { const char *name, *action; } actions[] = {
+        {"bash", "Running command…"}, {"read", "Reading file…"},
+        {"write", "Writing file…"}, {"edit", "Editing file…"},
+        {"apply_patch", "Applying patch…"}, {"job_output", "Checking job…"},
+        {"job_start", "Starting job…"}, {"board", "Finding chats…"},
+    };
+    size_t n = strcspn(summary, " ");
+    for (size_t i = 0; i < sizeof actions / sizeof actions[0]; i++) {
+        if (strlen(actions[i].name) == n && !memcmp(summary, actions[i].name, n)) return actions[i].action;
+    }
+    return "Running tool…";
+}
+
 // The work's spinner: its word, time, and the tool running.
 static bool collect_spinner(Ui *ui, long long now_ms, bool *have_after, BlockKind *after)
 {
@@ -514,9 +562,15 @@ static bool collect_spinner(Ui *ui, long long now_ms, bool *have_after, BlockKin
     snprintf(inner, sizeof inner, "%s", duration);
     if (ui->theme.spinner_fragments) {
         long long age = now_ms - ui->fragment_started_ms;
-        word = "";
-        if (ui->theme.spinner_summaries) {
-            word = ui->fragment;
+        if (!ui->turn.compacting && !ui->turn.stops_sent) {
+            word = ui->theme.spinner_summaries && !ui->stream_text.length ? ui->fragment : "";
+            if (ui->stream_text.length) age = elapsed_ms;
+            if (ui->theme.spinner_summaries && ui->running_tool.length) {
+                word = ui_tool_action(ui->running_tool.data);
+                ui->tool_action_shown = true;
+                // Short calls should be legible without waiting for the reveal.
+                age = now_ms - ui->tool_started_ms + 1600;
+            }
         }
         return spinner_row(ui, BLOCK_SPINNER, age, word, duration, have_after, after);
     }
@@ -706,7 +760,8 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
     int previous_height = ui->keep_rows;
     ui->keep_rows = keep;
     ui->seen_rows = 0;
-    ui->activity = (ToolActivity){.live = ui_turn_running(ui), .expanded = ui->expanded, .expanded_count = ui->expanded_count};
+    ui->activity = (ToolActivity){.live = ui_turn_running(ui), .group_tools = true,
+                                  .expanded = ui->expanded, .expanded_count = ui->expanded_count};
     ui->job_visible = false;
     memset(ui->tool_rows, 0, sizeof ui->tool_rows);
     ui->welcome_drawn = false;
@@ -757,7 +812,7 @@ static bool collect_rows(Ui *ui, int width, int skip, int keep, long long now_ms
     if (ok && ui->submitted.token[0] && count == ui->submitted.after_items) {
         const Buf *text = &ui->submitted.text;
         Block prompt = {BLOCK_USER, text->data + ui->submitted.offset, text->length - ui->submitted.offset,
-                        (int)ui->submitted.image_count, STATUS_NONE};
+                        0, STATUS_NONE};
         ok = collect_block(ui, &prompt, &have_after, &after);
     }
     ok = ok && collect_after(ui, count, &have_after, &after);
@@ -949,19 +1004,6 @@ static void draw_status(Ui *ui, int row, bool header)
             ui->confirmation_until_ms = 0;
         }
         column = draw_template(ui, true, row, column, left, &variables, base);
-    }
-    if (!header && ui->image_count > 0) {
-        char images[64];
-        const char *plural = "s";
-        if (ui->image_count == 1) {
-            plural = "";
-        }
-        snprintf(images, sizeof images, "  [%zu %s%s]", ui->image_count,
-                 ui->image_count > 1 ? "attachment" :
-                 !strncmp(ui->images[0], VIDEO_PATH, sizeof VIDEO_PATH - 1) ? "video" : "image", plural);
-        Style accent = base;
-        accent.fg = theme->accent;
-        column = screen_text(screen, row, column, screen->columns, images, strlen(images), accent);
     }
     // The scroll position belongs to the footer, never over the answer.
     char more[64];

@@ -35,12 +35,12 @@ static const char definitions[] =
     "["
     "{\"type\":\"function\",\"name\":\"bash\","
     "\"description\":\"Run a command with bash -c in the working directory and wait for it. stdin is empty; "
-    "stdout and stderr are combined. Long output keeps its first and last 16 KiB. Anything the command leaves "
-    "running is killed when it ends: use job_start for servers and other things that should keep running.\","
+    "stdout and stderr are combined. Long output keeps its first and last 16 KiB. Phi kills the command's "
+    "process group on exit. Use job_start for servers and other things that should keep running.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":{"
     "\"command\":{\"type\":\"string\",\"description\":\"The command to run.\"},"
     "\"timeout_s\":{\"type\":\"integer\",\"description\":\"Seconds before the command is killed. Default 120, "
-    "at most 600.\"}},"
+    "range 1 to 600.\"}},"
     "\"required\":[\"command\"],\"additionalProperties\":false}},"
     "{\"type\":\"function\",\"name\":\"read\","
     "\"description\":\"Read a text file. Lines are numbered from 1. At most 32 KiB is returned per call; use "
@@ -76,7 +76,7 @@ static const char definitions[] =
     "first, such as the signature of the function the change is in. Its lines start with a space (unchanged "
     "context: give about 3 lines before and after each change), - (removed) or + (added). End a hunk with "
     "*** End of File if it is at the end of the file. Paths are relative to the working directory. The whole "
-    "patch is checked first: if any part fails to apply, no file is changed.\","
+    "patch is checked before writing. Add File can overwrite an existing file. I/O errors can leave partial changes.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":{"
     "\"input\":{\"type\":\"string\",\"description\":\"The patch, from *** Begin Patch to *** End "
     "Patch.\"}},"
@@ -105,7 +105,7 @@ static const char definitions[] =
     "\"text\":{\"type\":\"string\",\"description\":\"What to write.\"}},"
     "\"required\":[\"job\",\"text\"],\"additionalProperties\":false}},"
     "{\"type\":\"function\",\"name\":\"job_stop\","
-    "\"description\":\"Stop a background job and everything it started (SIGTERM, then SIGKILL after 3 "
+    "\"description\":\"Stop a background job's process group (SIGTERM, then SIGKILL after 3 "
     "seconds), and return its last output.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":{"
     "\"job\":{\"type\":\"integer\",\"description\":\"The job's number.\"}},"
@@ -467,7 +467,7 @@ static bool tool_read(const JsonDoc *doc, const char *cwd, Buf *output, Buf *att
 
 // ---- write and edit -----------------------------------------------------
 
-static bool tool_write(const JsonDoc *doc, const char *cwd, Buf *output)
+static bool tool_write(const JsonDoc *doc, const char *cwd, Buf *output, Buf *diff)
 {
     bool phi_ok = true;
     Buf path;
@@ -487,12 +487,18 @@ static bool tool_write(const JsonDoc *doc, const char *cwd, Buf *output)
     }
     if (valid && phi_ok) {
         char message[1024];
+        struct stat info;
+        bool creating = diff && lstat(full_path, &info) < 0 && errno == ENOENT;
         const char *failure = overwrite_file(full_path, content.data, content.length, message, sizeof message);
         buf_clear(output);
         if (failure != nullptr) {
             phi_ok = tool_error(output, "%s", failure);
         } else {
             phi_ok = buf_appendf(output, "wrote %zu bytes to %s", content.length, full_path);
+            // Don't read an existing file (or duplicate its old contents in chat) for a write.
+            if (creating && !edit_preview(diff, &(Buf){}, &content, 0, 0, content.length)) {
+                buf_clear(diff);
+            }
         }
     }
     buf_free(&path);
@@ -665,6 +671,7 @@ static bool tool_job_stop(const JsonDoc *doc, const char *chat_id, Buf *output)
 bool tool_detail(const char *name, const char *arguments, size_t arguments_length, Buf *detail)
 {
     buf_clear(detail);
+    if (!strcmp(name, "board")) return buf_append_str(detail, "Find other chats");
     if (!strcmp(name, "restart")) {
         return buf_append_str(detail, "Phi after this turn");
     }
@@ -757,7 +764,7 @@ bool tool_run(const char *name, const char *arguments, size_t arguments_length, 
     } else if (strcmp(name, "read") == 0) {
         phi_ok = tool_read(&doc, cwd, output, attach);
     } else if (strcmp(name, "write") == 0) {
-        phi_ok = tool_write(&doc, cwd, output);
+        phi_ok = tool_write(&doc, cwd, output, diff);
     } else if (strcmp(name, "edit") == 0) {
         phi_ok = tool_edit(&doc, cwd, output, diff);
     } else if (strcmp(name, "apply_patch") == 0) {

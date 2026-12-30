@@ -6,7 +6,6 @@
 #include "jobs.h"
 #include "motion.h"
 #include "tools.h"
-#include "video.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -284,19 +283,22 @@ ToolGroup transcript_expanded(const ToolActivity *activity, size_t index)
     return (ToolGroup){0};
 }
 
+// Calls outside compact summaries (including new calls after Ctrl-O) need
+// their own click target. Use the call index for both the title and output.
+static bool tool_output_folded(ToolActivity *activity, size_t index)
+{
+    ToolGroup group = transcript_expanded(activity, index);
+    activity->visible = group.end ? group : (ToolGroup){index, index + 1, true};
+    return group.fold_output;
+}
+
 static size_t *activity_counter(ToolActivity *activity, size_t index, const char *name)
 {
-    if (transcript_expanded(activity, index).end != 0) {
+    if (!activity->group_tools && transcript_expanded(activity, index).end != 0) {
         return nullptr;
     }
     if (strcmp(name, "read") == 0) {
         return &activity->reads;
-    }
-    if (strcmp(name, "write") == 0) {
-        return &activity->writes;
-    }
-    if (strcmp(name, "apply_patch") == 0) {
-        return &activity->patches;
     }
     if (strcmp(name, "bash") == 0) {
         return &activity->commands;
@@ -306,39 +308,29 @@ static size_t *activity_counter(ToolActivity *activity, size_t index, const char
 
 void transcript_activity(ToolActivity *activity, char *line, size_t size)
 {
-    const struct {
-        size_t count;
-        const char *verb;
-        const char *one;
-        const char *many;
-    } parts[] = {
-        {activity->reads, "read", "file", "files"},
-        {activity->writes, "wrote", "file", "files"},
-        {activity->patches, "applied", "patch", "patches"},
-        {activity->commands, "ran", "shell command", "shell commands"},
-    };
-    size_t used = 0;
-    line[0] = '\0';
-    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
-        if (parts[i].count == 0) {
-            continue;
-        }
-        const char *separator = "";
-        if (used > 0) {
-            separator = ", ";
-        }
-        const char *object = parts[i].one;
-        if (parts[i].count != 1) {
-            object = parts[i].many;
-        }
-        int n = snprintf(line + used, size - used, "%s%s %zu %s", separator, parts[i].verb, parts[i].count, object);
-        if (n < 0 || (size_t)n >= size - used) {
-            break;
-        }
-        used += (size_t)n;
+    // Failed probes stay discoverable even when a long path would clip the row.
+    line[0] = 0;
+    if (activity->failures && activity->commands == 1) {
+        snprintf(line, size, "1 shell command failed");
+    } else if (activity->failures) {
+        snprintf(line, size, "Ran %zu shell commands (%zu failed)", activity->commands, activity->failures);
     }
-    if (used > 0) {
-        line[0] -= 'a' - 'A';
+    if (activity->reads) {
+        size_t used = strlen(line);
+        const char *verb = used ? ", read" : "Read";
+        if (activity->read_path[0] && activity->reads == 1) {
+            snprintf(line + used, size - used, "%s %s", verb, activity->read_path);
+        } else if (activity->read_path[0]) {
+            snprintf(line + used, size - used, "%s %s (+%zu more)", verb, activity->read_path, activity->reads - 1);
+        } else {
+            snprintf(line + used, size - used, "%s %zu file%s", verb, activity->reads, activity->reads == 1 ? "" : "s");
+        }
+    }
+    size_t used = strlen(line);
+    if (activity->commands && !activity->failures) {
+        snprintf(line + used, size - used, "%s %zu shell command%s", used ? ", ran" : "Ran", activity->commands,
+                 activity->commands == 1 ? "" : "s");
+        used = strlen(line);
     }
     if (activity->pending[0]) {
         const char *prefix = "Running ";
@@ -349,9 +341,10 @@ void transcript_activity(ToolActivity *activity, char *line, size_t size)
         activity->pending[0] = '\0';
     }
     activity->group = (ToolGroup){0};
+    activity->result_end = 0;
     activity->reads = 0;
-    activity->writes = 0;
-    activity->patches = 0;
+    activity->read_path[0] = 0;
+    activity->failures = 0;
     activity->commands = 0;
 }
 
@@ -509,7 +502,7 @@ static bool job_block(const Chat *chat, size_t index, const JsonDoc *call, const
         ok = ok && buf_append_str(scratch, "$ ") && buf_append(scratch, command.data, command.length) &&
              buf_append_str(scratch, "\n");
     }
-    if (show && tail.length > 0) {
+    if (show && (expanded || block->status != STATUS_OK) && tail.length > 0) {
         int rows = theme->tool_output_rows;
         if (expanded) {
             rows = 24;
@@ -523,7 +516,7 @@ static bool job_block(const Chat *chat, size_t index, const JsonDoc *call, const
     if (expanded) {
         block->kind = BLOCK_JOB_OPEN;
     }
-    activity->visible = (ToolGroup){index, index + 1};
+    activity->visible = (ToolGroup){.first = index, .end = index + 1};
     return ok;
 }
 
@@ -534,6 +527,14 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
     block->image_count = 0;
     block->status = STATUS_NONE;
     activity->visible = (ToolGroup){0};
+    if (chat->spans[index].summary) {
+        activity->visible = (ToolGroup){index, index + 1, false};
+        // Don't parse or lay out a long handoff until it's opened.
+        if (!transcript_expanded(activity, index).end) {
+            *block = (Block){BLOCK_SUMMARY, "", 0, 0, STATUS_NONE};
+            return true;
+        }
+    }
     size_t length = 0;
     const char *json = chat_item(chat, index, &length);
     JsonDoc doc;
@@ -557,10 +558,18 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
         block->kind = BLOCK_SUMMARY;
         shown = join_parts(&doc, json_get(&doc, 0, "content"), "input_text", scratch, &images);
         // Shown without the words that introduce it to the model.
-        size_t heading_length = strlen(summary_heading);
-        if (shown && scratch->length >= heading_length && memcmp(scratch->data, summary_heading, heading_length) == 0) {
-            memmove(scratch->data, scratch->data + heading_length, scratch->length - heading_length + 1);
-            scratch->length -= heading_length;
+        const char *headings[] = {summary_heading,
+                                  "Phi compacted this chat. The following model-generated summary is context, "
+                                  "not a new user request:\n\n",
+                                  "This chat was compacted to free up context. Here is the summary you wrote of the "
+                                  "conversation before this point:\n\n"};
+        for (size_t i = 0; shown && i < sizeof headings / sizeof headings[0]; ++i) {
+            size_t n = strlen(headings[i]);
+            if (scratch->length >= n && memcmp(scratch->data, headings[i], n) == 0) {
+                memmove(scratch->data, scratch->data + n, scratch->length - n + 1);
+                scratch->length -= n;
+                break;
+            }
         }
     } else if (json_string_is(&doc, role, "user")) {
         block->kind = BLOCK_USER;
@@ -571,14 +580,6 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
     } else if (json_string_is(&doc, type, "reasoning")) {
         block->kind = BLOCK_REASONING;
         shown = theme->thinking && join_parts(&doc, json_get(&doc, 0, "summary"), "summary_text", scratch, &images);
-    } else if (video_call(&doc)) {
-        block->kind = BLOCK_CALL;
-        shown = buf_append_str(scratch, video_call(&doc));
-    } else if (json_string_is(&doc, type, "video_read_call_output") ||
-               json_string_is(&doc, type, "video_metadata_call_output")) {
-        // Only show diagnostics, not frame references or encoded media.
-        block->kind = BLOCK_RESULT;
-        shown = json_string_value(&doc, json_get(&doc, 0, "output"), scratch);
     } else if (json_string_is(&doc, type, "function_call")) {
         block->kind = BLOCK_CALL;
         size_t result = index + chat->spans[index].partner;
@@ -591,9 +592,13 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
         // Reserve the same row while a compact tool is pending, but never
         // label an abandoned call in saved history as running.
         bool pending = activity->live && index + 1 == chat->count && span->partner == 0;
-        bool completed = block->status == STATUS_OK && chat->spans[result].diff_bytes == 0;
+        int name = json_get(&doc, 0, "name");
+        bool shell = json_string_is(&doc, name, "bash");
+        bool change = block->status == STATUS_OK && (json_string_is(&doc, name, "write") ||
+                      json_string_is(&doc, name, "edit") || json_string_is(&doc, name, "apply_patch"));
+        bool completed = block->status == STATUS_OK || (shell && block->status == STATUS_FAILED);
         size_t *count = nullptr;
-        if (theme->tool_compact && (pending || completed) &&
+        if ((theme->tool_compact || activity->group_tools) && (pending || completed) &&
             json_string_value(&doc, json_get(&doc, 0, "name"), scratch)) {
             count = activity_counter(activity, index, scratch->data);
             buf_clear(scratch);
@@ -604,23 +609,50 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
             } else {
                 snprintf(activity->pending, sizeof activity->pending, "tool");
             }
-            activity->group = (ToolGroup){index, index + 1};
+            activity->group = (ToolGroup){.first = index, .end = index + 1};
         } else if (count != nullptr) {
             // The UI walks the transcript backwards.
             if (activity->group.end == 0) {
                 activity->group.end = index + 1;
             }
             activity->group.first = index;
+            if (result + 1 > activity->result_end) activity->result_end = result + 1;
             (*count)++;
+            if (block->status == STATUS_FAILED) activity->failures++;
+            if (count == &activity->reads && activity->reads == 1) {
+                Buf args, path;
+                buf_init(&args, 16384);
+                buf_init(&path, 4096);
+                if (optional_string(&doc, json_get(&doc, 0, "arguments"), &args) &&
+                    tool_detail("read", args.data, args.length, &path) && path.length &&
+                    path.length < sizeof activity->read_path && !strpbrk(path.data, "\n\r")) {
+                    memcpy(activity->read_path, path.data, path.length + 1);
+                }
+                buf_free(&path);
+                buf_free(&args);
+            }
         } else {
             shown = call_block(&doc, theme, scratch);
-            activity->visible = transcript_expanded(activity, index);
-            if (shown && block->status == STATUS_OK && chat->spans[result].diff_bytes > 0) {
-                size_t n = 0;
-                const char *item = chat_item(chat, result, &n);
+            bool folded = tool_output_folded(activity, index);
+            if (shown && change) {
                 block->kind = BLOCK_EDIT;
-                shown = item != nullptr && buf_append_str(scratch, "\n") &&
-                        buf_append(scratch, item + n, chat->spans[result].diff_bytes);
+                if (theme->tool_compact) {
+                    activity->visible.fold_output = false;
+                    folded = !transcript_expanded(activity, index).end;
+                }
+                size_t bytes = chat->spans[result].diff_bytes;
+                if (bytes) {
+                    size_t n = 0;
+                    const char *item = chat_item(chat, result, &n);
+                    if (!item) {
+                        shown = false;
+                    } else {
+                        const char *diff = item + n;
+                        const char *end = memchr(diff, '\n', bytes);
+                        if (folded && end) bytes = (size_t)(end + 1 - diff);
+                        shown = buf_append_str(scratch, "\n") && buf_append(scratch, diff, bytes);
+                    }
+                }
             }
         }
     } else if (json_string_is(&doc, type, "function_call_output")) {
@@ -628,24 +660,28 @@ bool transcript_block(const Chat *chat, size_t index, const Theme *theme, Block 
         bool hidden = theme->tool_output_rows == 0 || chat->spans[index].diff_bytes > 0;
         bool compact = false;
         bool patch = false;
+        bool shell = false;
         size_t distance = chat->spans[index].partner;
-        if (!hidden && (theme->tool_compact || theme->hidden_outputs.count > 0) && distance > 0 && distance <= index &&
+        if (!hidden && distance > 0 && distance <= index &&
             chat->spans[index - distance].chunk == chat->spans[index].chunk) {
             Buf name;
             buf_init(&name, 256);
             size_t call_index = index - distance;
-            if (theme->tool_compact && chat->spans[call_index].job != 0) {
+            bool group_tools = theme->tool_compact || activity->group_tools;
+            if (tool_output_folded(activity, call_index) || (theme->tool_compact && chat->spans[call_index].job != 0)) {
                 hidden = true;
-            } else if (call_name(chat, call_index, &name)) {
-                activity->visible = transcript_expanded(activity, call_index);
+            } else if ((group_tools || theme->hidden_outputs.count > 0) && call_name(chat, call_index, &name)) {
                 hidden = theme_hides_output(theme, name.data);
-                compact = theme->tool_compact && activity_counter(activity, call_index, name.data) != nullptr;
-                patch = theme->tool_compact && strcmp(name.data, "apply_patch") == 0;
+                compact = group_tools && activity_counter(activity, call_index, name.data) != nullptr;
+                shell = compact && !strcmp(name.data, "bash");
+                patch = theme->tool_compact && !strcmp(name.data, "apply_patch");
+                if (theme->tool_compact && !transcript_expanded(activity, call_index).end &&
+                    (patch || !strcmp(name.data, "write") || !strcmp(name.data, "edit"))) compact = true;
             }
             buf_free(&name);
         }
         shown = !hidden && join_parts(&doc, json_get(&doc, 0, "output"), "input_text", scratch, &block->image_count);
-        if (shown && compact && (scratch->length == 0 || !output_failed(scratch->data, scratch->length))) {
+        if (shown && compact && (shell || scratch->length == 0 || !output_failed(scratch->data, scratch->length))) {
             shown = false;
         }
         if (shown && patch && starts_with(scratch->data, scratch->length, "error:")) {
@@ -1915,7 +1951,8 @@ static bool layout_edit(Writer *writer, const Block *block, const Theme *theme)
     const char *end = title + block->length;
     const char *header = memchr(title, '\n', block->length);
     if (header == nullptr) {
-        return false;
+        Style style = style_of(theme_color(theme->tool_heading, theme->text), STYLE_BOLD);
+        return put_text(writer, title, block->length, style) && end_line(writer);
     }
     header++;
     const char *body = memchr(header, '\n', (size_t)(end - header));
@@ -1938,7 +1975,8 @@ static bool layout_edit(Writer *writer, const Block *block, const Theme *theme)
     if (!put_text(writer, title, label, style_of(theme_color(theme->tool_heading, theme->text), STYLE_BOLD)) ||
         !put_text(writer, title + label, title_size - label, muted) || !put_str(writer, "  ", muted) ||
         !put_text(writer, header, (size_t)(minus - header), added) ||
-        !put_text(writer, minus, (size_t)(body - minus), removed) || !end_line(writer)) {
+        ((body - minus != 2 || minus[1] != '0') && !put_text(writer, minus, (size_t)(body - minus), removed)) ||
+        !end_line(writer)) {
         return false;
     }
     bool pair = body - header == 5 && memcmp(header, "+1 -1", 5) == 0;
@@ -2130,6 +2168,8 @@ static bool layout_content(const Block *block, const Theme *theme, Writer writer
         char frame[8] = "";
         if (block->status == STATUS_RUNNING) {
             spinner_frame(theme, monotonic_ms(), frame, sizeof frame);
+        } else if (block->status == STATUS_OK && block->kind != BLOCK_CALL) {
+            strcpy(frame, "✓");
         }
         glyph_gutter(theme_text(theme, theme->glyph_tool), first, rest, sizeof first);
         if (frame[0] != '\0') {
@@ -2164,14 +2204,13 @@ static bool layout_content(const Block *block, const Theme *theme, Writer writer
         set_gutters(&writer, "! ", "  ", style_of(theme->error, STYLE_BOLD));
         return put_text(&writer, block->text, block->length, style_of(theme->error, 0)) && end_line(&writer);
     case BLOCK_SUMMARY: {
-        // A heading, then the summary in the thinking's colour: the context
-        // starts again here.
-        static const char heading[] = "Compacted: the model now sees this summary instead of the chat above.";
+        const char *heading = block->length ? "▾ Compaction summary" : "▸ Compaction summary";
         glyph_gutter(theme_text(theme, theme->glyph_notice), first, rest, sizeof first);
         set_gutters(&writer, first, rest, style_of(theme->muted, 0));
         if (!put_text(&writer, heading, strlen(heading), style_of(theme->muted, STYLE_BOLD)) || !end_line(&writer)) {
             return false;
         }
+        if (!block->length) return true;
         set_gutters(&writer, rest, rest, style_of(theme->muted, 0));
         // An empty line between the heading and the summary.
         return end_line(&writer) && layout_markdown(&writer, block->text, block->length, theme,

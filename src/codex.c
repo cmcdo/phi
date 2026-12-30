@@ -1,5 +1,4 @@
 #include "codex.h"
-#include "video.h"
 
 #include "auth.h"
 #include "extensions.h"
@@ -70,27 +69,6 @@ static bool write_body(void *context, HttpSink *sink)
     return codex_write_body(body->chat, body->question, sink);
 }
 
-// Function definitions are fixed per prompt. The native tool follows the lifetime
-// of input_video_reference in the live context, including resumed turns.
-static bool write_tools(const Chat *chat, HttpSink *sink)
-{
-    const Buf *tools = chat_tools(chat);
-    if (!video_active(chat)) return http_sink_write(sink, tools->data, tools->length);
-    size_t end = tools->length;
-    while (end && strchr(" \t\r\n", tools->data[end-1])) end--;
-    if (!end || tools->data[--end] != ']') return false;
-    bool empty = memchr(tools->data, '{', end) == nullptr;
-    const char *tool = video_native(chat) ? "{\"type\":\"video_read\",\"execution\":\"client\"}]" :
-        "{\"type\":\"function\",\"name\":\"video_frames\",\"strict\":false,"
-        "\"description\":\"Read attached video metadata and JPEG frames (no audio). "
-        "Omit start_seconds for metadata only. Otherwise request up to 16 frames over at most 300 seconds.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"video_id\":{\"type\":\"string\"},"
-        "\"start_seconds\":{\"type\":\"number\"},\"end_seconds\":{\"type\":\"number\"},"
-        "\"fps\":{\"type\":\"number\"}},\"required\":[\"video_id\"],\"additionalProperties\":false}}]";
-    return http_sink_write(sink, tools->data, end) && (empty || http_sink_write_str(sink, ",")) &&
-           http_sink_write_str(sink, tool);
-}
-
 bool codex_write_body(const Chat *chat, const char *question, HttpSink *sink)
 {
     const char *model = chat->model.data;
@@ -131,8 +109,9 @@ bool codex_write_body(const Chat *chat, const char *question, HttpSink *sink)
         }
         ok = ok && http_sink_write_str(sink, question);
     }
+    const Buf *tools = chat_tools(chat);
     ok = ok && http_sink_write_str(sink, "],\"tools\":") &&
-         write_tools(chat, sink) &&
+         http_sink_write(sink, tools->data, tools->length) &&
          http_sink_write_str(sink, ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true") &&
          http_sink_write_str(sink, ",\"reasoning\":{\"effort\":") && write_json_string(sink, chat->effort.data) &&
          http_sink_write_str(sink, ",\"summary\":\"auto\"}") &&
@@ -463,17 +442,6 @@ static AttemptResult attempt(Chat *chat, const Credentials *credentials, unsigne
 
 static bool request(Chat *chat, Events *events, const Purpose *purpose)
 {
-    if (video_active(chat)) {
-        if (!video_supported(chat)) {
-            report("this chat contains video; switch back to gpt-6.3-astra or start a new chat");
-            return false;
-        }
-        size_t media, audio;
-        if (!chat_media_budget(chat, &media, &audio)) {
-            report("video context contains missing media or exceeds the inline media limit");
-            return false;
-        }
-    }
     Credentials credentials = {0};
     if (strncmp(chat->model.data, "local:", 6) == 0) {
         unsigned short port = extensions_local_port(chat->model.data + 6);

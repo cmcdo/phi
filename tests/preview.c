@@ -304,6 +304,10 @@ static bool prepare(Ui *ui, const Preview *p)
             }
             ui_clear_response(ui);
         }
+        if (p->time_ms >= 2000) {
+            if (!buf_append_str(&ui->stream_reasoning, "Checking the empty route")) return false;
+            ui_update_fragment(ui, 2000);
+        }
         frame_ms = p->time_ms;
     } else if (strcmp(p->scene, "steering") == 0) {
         ui->turn.working = true;

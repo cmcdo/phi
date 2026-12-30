@@ -71,22 +71,28 @@ int rows_put_text(Rows *rows, int row, int column, const char *text, Style style
 typedef struct {
     size_t first;
     size_t end;
+    // A standalone title toggles its output instead of opening a summary.
+    bool fold_output;
 } ToolGroup;
 
 typedef struct {
+    // Local overrides: expanded summaries or folded individual outputs.
     const ToolGroup *expanded;
     size_t expanded_count;
+    // The UI discovers the whole run before deciding whether to expand it.
+    bool group_tools;
+    size_t result_end;
     ToolGroup group;
-    ToolGroup visible; // Expanded group owning this title or result.
+    ToolGroup visible; // Click target owning this title or result.
     size_t reads;
-    size_t writes;
-    size_t patches;
+    char read_path[96];
+    size_t failures;
     size_t commands;
     bool live;
     char pending[512];
 } ToolActivity;
 
-// Empty when the call is not part of a locally expanded summary.
+// Empty when the call has no local override.
 ToolGroup transcript_expanded(const ToolActivity *activity, size_t index);
 
 // Formats and clears a compact group, including its pending shell call. Empty if none.

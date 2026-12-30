@@ -413,7 +413,8 @@ bool runner_send(const char *id, const Work *work, char *token, size_t token_siz
     return runner_submit(id, work, token, token_size, nullptr);
 }
 
-bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered)
+static bool submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered,
+                   bool steer_if_busy, bool overrides)
 {
     if (offered) {
         *offered = false;
@@ -438,7 +439,15 @@ bool runner_submit(const char *id, const Work *work, char *token, size_t token_s
         report("work is stranded in %s; use /resume to run it before sending more", path);
         ok = false;
     }
-    ok = ok && encode_work(work, token, &all);
+    Work delivery = *work;
+    if (ok && state.working && steer_if_busy) {
+        if (overrides || work->image_count || !work->text[0]) {
+            report("busy chat: steering needs nonempty text only; use `phi queue` for a separate turn");
+            ok = false;
+        }
+        delivery.kind = WORK_STEER;
+    }
+    ok = ok && encode_work(&delivery, token, &all);
     if (ok && !state.working) {
         ok = start_runner(id);
     }
@@ -456,6 +465,16 @@ bool runner_submit(const char *id, const Work *work, char *token, size_t token_s
     buf_free(&all);
     close(fd);
     return ok;
+}
+
+bool runner_submit(const char *id, const Work *work, char *token, size_t token_size, bool *offered)
+{
+    return submit(id, work, token, token_size, offered, false, false);
+}
+
+bool runner_send_prompt(const char *id, const Work *work, bool overrides, char *token, size_t token_size)
+{
+    return submit(id, work, token, token_size, nullptr, true, overrides);
 }
 
 bool runner_has_queued(const char *id)

@@ -74,21 +74,13 @@ static void select_visible(Board *board)
     }
 }
 
-void board_read(Board *board)
+// The window and the board tool share the same cutoff, states and ordering.
+static bool load_board(Board *board)
 {
-    int selected_section = -1;
-    char selected_id[32];
-    selected_id[0] = '\0';
-    if (board->selected < board->count) {
-        int group = section(board, board->selected);
-        if (folded(board, group)) {
-            selected_section = group;
-        }
-        snprintf(selected_id, sizeof selected_id, "%s", board->chats[board->selected].id);
-    }
     size_t count = 0;
     if (!chat_board_list(board->chats, max_board_chats, &count)) {
-        count = 0;
+        board->count = 0;
+        return false;
     }
     for (size_t i = 0; i < count; i++) {
         ChatState state = CHAT_IDLE;
@@ -112,6 +104,24 @@ void board_read(Board *board)
         board->states[j] = state;
     }
     board->count = count;
+    return true;
+}
+
+void board_read(Board *board)
+{
+    int selected_section = -1;
+    char selected_id[32];
+    selected_id[0] = '\0';
+    if (board->selected < board->count) {
+        int group = section(board, board->selected);
+        if (folded(board, group)) {
+            selected_section = group;
+        }
+        snprintf(selected_id, sizeof selected_id, "%s", board->chats[board->selected].id);
+    }
+    bool loaded = load_board(board);
+    (void)loaded;
+    size_t count = board->count;
     board->selected = 0;
     for (size_t i = 0; i < count; i++) {
         // A folded heading belongs to the section, not its changing first chat.
@@ -126,6 +136,60 @@ void board_read(Board *board)
     select_visible(board);
     board->stale = false;
     board->read_ms = monotonic_ms();
+}
+
+bool board_query(const JsonDoc *args, const char *chat_id, Buf *out)
+{
+    Board board = {0};
+    int query = json_get(args, 0, "query");
+    int state = json_get(args, 0, "state");
+    int offset = json_get(args, 0, "offset");
+    long long skip = 0;
+    // Never silently turn a malformed filter into an unfiltered listing.
+    if (args->count != 1u + 2u * ((query >= 0) + (state >= 0) + (offset >= 0))) {
+        return buf_append_str(out, "error: expected only query, state and offset");
+    }
+    if (offset >= 0 && (!json_integer_value(args, offset, &skip) || skip < 0)) {
+        return buf_append_str(out, "error: offset must be a nonnegative integer");
+    }
+    if (state >= 0 && !json_string_is(args, state, "working") && !json_string_is(args, state, "new") &&
+        !json_string_is(args, state, "failed") && !json_string_is(args, state, "idle")) {
+        return buf_append_str(out, "error: invalid board state");
+    }
+    if (query >= 0) {
+        Buf text;
+        buf_init(&text, sizeof board.query - 1);
+        bool valid = json_string_value(args, query, &text) && !memchr(text.data, 0, text.length);
+        if (valid) memcpy(board.query, text.data, text.length);
+        buf_free(&text);
+        if (!valid) return buf_append_str(out, "error: query must be a string of at most 159 bytes without NUL");
+    }
+    board.chats = calloc(max_board_chats, sizeof *board.chats);
+    board.states = calloc(max_board_chats, sizeof *board.states);
+    if (!board.chats || !board.states || !load_board(&board)) {
+        free(board.chats);
+        free(board.states);
+        return buf_append_str(out, "error: unable to read the chat board");
+    }
+    // Bound each page even when paths and titles require JSON escaping.
+    bool ok = buf_append_str(out, "{\"chats\":[");
+    int total = 0, shown = 0;
+    for (size_t i = 0; ok && i < board.count; i++) {
+        const ChatSummary *chat = &board.chats[i];
+        const char *status = board.states[i] == CHAT_IDLE ? "idle" : chat_state_name(board.states[i]);
+        if (!strcmp(chat->id, chat_id) || !matches(&board, i) ||
+            (state >= 0 && !json_string_is(args, state, status))) continue;
+        total++;
+        if (total <= skip || shown == 10) continue;
+        ok = buf_appendf(out, "%s{\"id\":\"%s\",\"state\":\"%s\",\"starred\":%s,\"modified_s\":%lld,\"title\":",
+                         shown ? "," : "", chat->id, status, chat->starred ? "true" : "false", chat->modified_s) &&
+             json_append_string(out, chat->title, strlen(chat->title)) && buf_append_str(out, ",\"cwd\":") &&
+             json_append_string(out, chat->cwd, strlen(chat->cwd)) && buf_append_str(out, "}");
+        shown++;
+    }
+    free(board.chats);
+    free(board.states);
+    return ok && buf_appendf(out, "],\"total\":%d}", total);
 }
 
 static void move_selection(Board *board, int start, int step)

@@ -9,14 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 
 const Command commands[] = {
     {"/model", "NAME", "the model for the next turn"},
     {"/effort", "LEVEL", "how hard it thinks"},
-    {"/video", "FILE", "attach a recording to the next prompt (Astra)"},
-    {"/image", "FILE", "attach an image to the next prompt"},
     {"/theme", "NAME", "change the look"},
     {"/compact", "FOCUS", "summarise the chat so far, to free up context"},
     {"/copy", "", "copy the last answer as Markdown"},
@@ -120,21 +117,6 @@ static void complete_themes(const char *word, size_t length, Completion *complet
     buf_free(&names);
 }
 
-static bool has_image_extension(const char *name)
-{
-    const char *dot = strrchr(name, '.');
-    if (dot == nullptr) {
-        return false;
-    }
-    const char *extensions[] = {".png", ".jpg", ".jpeg", ".gif", ".webp"};
-    for (size_t i = 0; i < sizeof extensions / sizeof extensions[0]; i++) {
-        if (strcasecmp(dot, extensions[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static int compare_candidates(const void *a, const void *b)
 {
     const Candidate *left = a;
@@ -142,8 +124,8 @@ static int compare_candidates(const void *a, const void *b)
     return strcmp(left->text, right->text);
 }
 
-// Directories and images whose path starts with word.
-static void complete_path(const char *word, size_t length, const char *cwd, bool images, Completion *completion)
+// Directories and files whose path starts with word.
+static void complete_path(const char *word, size_t length, const char *cwd, Completion *completion)
 {
     char typed[max_completed_path + 1];
     if (length > max_completed_path) {
@@ -215,7 +197,7 @@ static void complete_path(const char *word, size_t length, const char *cwd, bool
             char label[sizeof completion->items[0].label];
             snprintf(label, sizeof label, "%s/", entry_name);
             add(completion, text, label, "", false);
-        } else if (S_ISREG(info.st_mode) && (!images || has_image_extension(entry_name))) {
+        } else if (S_ISREG(info.st_mode)) {
             snprintf(text, sizeof text, "%s%s", folder, entry_name);
             add(completion, text, entry_name, "", true);
         }
@@ -239,7 +221,7 @@ void complete(const char *text, size_t length, size_t cursor, const ModelList *m
     }
     if (at < length && text[at] == '@') {
         completion->start = at + 1;
-        complete_path(text + at + 1, length - at - 1, cwd, false, completion);
+        complete_path(text + at + 1, length - at - 1, cwd, completion);
         return;
     }
     if (text[0] != '/' || memchr(text, '\n', length) != nullptr) {
@@ -262,10 +244,6 @@ void complete(const char *text, size_t length, size_t cursor, const ModelList *m
         complete_models(models, argument, argument_length, completion);
     } else if (name_length == strlen("/effort") && starts_with(text, "/effort", name_length) && one_word) {
         complete_efforts(models_find(models, model), argument, argument_length, completion);
-    } else if (name_length == strlen("/image") && starts_with(text, "/image", name_length)) {
-        complete_path(argument, argument_length, ".", true, completion);
-    } else if (name_length == strlen("/video") && starts_with(text, "/video", name_length)) {
-        complete_path(argument, argument_length, ".", false, completion);
     }
 }
 

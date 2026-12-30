@@ -1,15 +1,28 @@
 #include "shell.h"
 
-#ifdef PHI_SOOT
 #include <pty.h>
-#include <terminal.h>
+#include <unistd.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "shell_builtin.h"
+
+static bool init_grid(Grid *g, int rows, int cols)
+{
+    g->cursor_visible = true;
+    g->style = plain;
+    return resize_grid(g, rows, cols);
+}
+
+static void destroy_grid(Grid *g)
+{
+    screen_free(&g->cells);
+}
+
 struct ShellSession {
-    struct soot_terminal grid;
-    struct soot_pty pty;
+    Grid grid;
+    Pty pty;
     Buf input;
     size_t sent;
 };
@@ -24,15 +37,6 @@ static void dimensions(const Screen *screen, unsigned *rows, unsigned *cols)
     // Sprigvim's popup proportions, minus the one-cell frame.
     *rows = screen->rows * 76 / 100 - 2;
     *cols = screen->columns * 82 / 100 - 2;
-    if (*rows > SOOT_MAX_ROWS) {
-        *rows = SOOT_MAX_ROWS;
-    }
-    if (*cols > SOOT_MAX_COLS) {
-        *cols = SOOT_MAX_COLS;
-    }
-    if (*rows * *cols > SOOT_MAX_CELLS) {
-        *rows = SOOT_MAX_CELLS / *cols;
-    }
 }
 
 const char *shell_toggle(Shell *shell, const Screen *screen, const char *cwd)
@@ -44,7 +48,7 @@ const char *shell_toggle(Shell *shell, const Screen *screen, const char *cwd)
         unsigned rows, cols;
         dimensions(screen, &rows, &cols);
         struct ShellSession *s = calloc(1, sizeof *s);
-        if (!s || !soot_terminal_init(&s->grid, rows, cols)) {
+        if (!s || !init_grid(&s->grid, rows, cols)) {
             free(s);
             return "cannot allocate terminal";
         }
@@ -53,13 +57,13 @@ const char *shell_toggle(Shell *shell, const Screen *screen, const char *cwd)
             program = "/bin/sh";
         }
         char *argv[] = {program, "-i", nullptr};
-        if (soot_pty_spawn(&s->pty, argv, cwd, "xterm-256color", rows, cols) < 0) {
+        if (spawn_pty(&s->pty, argv, cwd, rows, cols) < 0) {
             int error = errno;
-            soot_terminal_destroy(&s->grid);
+            destroy_grid(&s->grid);
             free(s);
             return strerror(error);
         }
-        buf_init(&s->input, 16 * 1024 * 1024 + SOOT_REPLY_BYTES + 12);
+        buf_init(&s->input, 16 * 1024 * 1024 + 16384 + 12);
         shell->session = s;
     }
     shell->open = !shell->open;
@@ -70,8 +74,8 @@ void shell_close(Shell *shell)
 {
     struct ShellSession *s = shell->session;
     if (s) {
-        soot_pty_destroy(&s->pty);
-        soot_terminal_destroy(&s->grid);
+        destroy_pty(&s->pty);
+        destroy_grid(&s->grid);
         buf_free(&s->input);
         free(s);
     }
@@ -109,7 +113,7 @@ bool shell_pump(Shell *shell, short events)
         return false;
     }
     if ((events & POLLOUT) && s->input.length) {
-        ssize_t n = soot_pty_write(&s->pty, s->input.data + s->sent, s->input.length - s->sent);
+        ssize_t n = write(s->pty.fd, s->input.data + s->sent, s->input.length - s->sent);
         if (n < 0) {
             return errno == EAGAIN || errno == EINTR;
         }
@@ -121,17 +125,16 @@ bool shell_pump(Shell *shell, short events)
     }
     // Bound each turn so a noisy hidden shell cannot starve the editor.
     for (int i = 0; i < 8 && (events & POLLIN); ++i) {
-        char bytes[SOOT_PTY_CHUNK];
-        ssize_t n = soot_pty_read(&s->pty, bytes, sizeof bytes);
+        char bytes[16384];
+        ssize_t n = read(s->pty.fd, bytes, sizeof bytes);
         if (n < 0) {
             return errno == EAGAIN || errno == EINTR;
         }
-        if (!n || soot_terminal_feed(&s->grid, bytes, n) != (size_t)n || s->grid.error) {
+        if (n == 0) {
             return false;
         }
-        size_t count = soot_terminal_take_replies(&s->grid, bytes, sizeof bytes);
-        if (count && !queue(s, bytes, count)) {
-            return false;
+        for (ssize_t j = 0; j < n; j++) {
+            feed(&s->grid, bytes[j]);
         }
     }
     return true;
@@ -182,17 +185,6 @@ bool shell_key(Shell *shell, const Key *key, const Buf *paste)
         return queue(s, seq, strlen(seq)) && queue(s, &cursor, 1);
     }
     return queue(s, seq, strlen(seq));
-}
-
-static uint32_t color(uint32_t value)
-{
-    if ((value >> 24) == 2) {
-        return value & 0xffffff;
-    }
-    if (value >> 24) {
-        return color_indexed + (value & 255);
-    }
-    return color_default;
 }
 
 static void frame(Screen *screen, const Theme *theme, int top, int left, int rows, int cols)
@@ -247,11 +239,12 @@ bool shell_draw(Shell *shell, Screen *screen, const Theme *theme)
         shell->open = false;
         return true;
     }
-    struct soot_terminal *t = &s->grid;
+    Grid *t = &s->grid;
     unsigned rows, cols;
     dimensions(screen, &rows, &cols);
-    if (rows != t->rows || cols != t->cols) {
-        if (!soot_terminal_resize(t, rows, cols) || soot_pty_resize(&s->pty, rows, cols) < 0) {
+    if ((int)rows != t->cells.rows || (int)cols != t->cells.columns) {
+        struct winsize size = {.ws_row = rows, .ws_col = cols};
+        if (!resize_grid(t, rows, cols) || ioctl(s->pty.fd, TIOCSWINSZ, &size) < 0) {
             return false;
         }
     }
@@ -260,29 +253,17 @@ bool shell_draw(Shell *shell, Screen *screen, const Theme *theme)
     frame(screen, theme, top, left, rows, cols);
     for (unsigned y = 0; y < rows; ++y) {
         for (unsigned x = 0; x < cols; ++x) {
-            const struct soot_cell *cell = soot_terminal_cell(t, y, x);
-            if (cell->style & SOOT_CELL_CONTINUATION) {
+            Cell cell = t->cells.back[y * cols + x];
+            if (cell.width == 0) {
                 continue;
             }
-            const struct soot_attr *a = soot_terminal_attr(t, cell);
-            Style style = {color(a->fg), color(a->bg), a->flags & (SOOT_BOLD | SOOT_DIM | SOOT_ITALIC)};
+            Style style = cell.style;
+            uint32_t cp = cell.codepoint;
             if (style.bg == color_default) {
                 style.bg = theme->background;
             }
             if (style.fg == color_default) {
                 style.fg = theme->text;
-            }
-            if (a->underline) {
-                style.flags |= STYLE_UNDERLINE;
-            }
-            if (((a->flags & SOOT_REVERSE) != 0) != t->screen_reverse) {
-                style.flags |= STYLE_REVERSE;
-            }
-            uint32_t text[SOOT_MAX_CLUSTER_SCALARS];
-            size_t n = soot_terminal_text(t, cell, text, SOOT_MAX_CLUSTER_SCALARS);
-            uint32_t cp = ' ';
-            if (n && n != SIZE_MAX && !(a->flags & SOOT_CONCEAL) && codepoint_width(text[0]) > 0) {
-                cp = text[0];
             }
             char bytes[4];
             size_t length = utf8_encode(cp, bytes);
@@ -291,18 +272,7 @@ bool shell_draw(Shell *shell, Screen *screen, const Theme *theme)
     }
     screen_set_cursor(screen, 0, 0, CURSOR_HIDDEN);
     if (t->cursor_visible) {
-        screen_set_cursor(screen, top + t->screen->cursor.row, left + t->screen->cursor.col, CURSOR_BLOCK);
+        screen_set_cursor(screen, top + t->y, left + clamp(t->x, cols - 1), CURSOR_BLOCK);
     }
     return true;
 }
-#else
-const char *shell_toggle(Shell *, const Screen *, const char *)
-{
-    return "No terminal support: build libsoot-core.a in ~/soot/build and /restart";
-}
-void shell_close(Shell *) {}
-struct pollfd shell_poll(const Shell *) { return (struct pollfd){.fd = -1}; }
-bool shell_pump(Shell *, short) { return false; }
-bool shell_key(Shell *, const Key *, const Buf *) { return false; }
-bool shell_draw(Shell *, Screen *, const Theme *) { return false; }
-#endif

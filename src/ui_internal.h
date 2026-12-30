@@ -79,8 +79,6 @@ typedef struct {
     int watch_fd;
     char model[256];
     char effort[64];
-    char images[max_prompt_images][4096];
-    size_t image_count;
 
     Theme theme;
     char theme_name[64];
@@ -113,8 +111,6 @@ typedef struct {
         size_t offset;
         size_t after_items;
         char token[32];
-        char images[max_prompt_images][4096];
-        size_t image_count;
     } submitted;
     // The queue is replaced by rename. Only decode it when it changes.
     struct {
@@ -153,7 +149,10 @@ typedef struct {
     Buf stream_reasoning;
     Buf running_tool;
     long long tool_started_ms;
+    bool tool_action_shown;
     char fragment[4 * max_dimension + 1];
+    char outgoing_fragment[4 * max_dimension + 1];
+    long long fragment_rewind_ms;
     size_t fragment_line;
     long long fragment_started_ms;
     long long fragment_wait_ms;
@@ -224,6 +223,7 @@ void ui_begin_turn(Ui *ui, long long started_ms);
 bool ui_turn_running(const Ui *ui);
 void ui_on_event_line(Ui *ui, const char *line, size_t length);
 void ui_update_fragment(Ui *ui, long long now_ms);
+const char *ui_tool_action(const char *summary);
 void ui_clear_response(Ui *ui);
 void ui_clear_live(Ui *ui);
 void ui_refresh_chat(Ui *ui);

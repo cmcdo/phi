@@ -1,6 +1,40 @@
 #include "test.h"
 #include "ui_internal.h"
 
+static void test_growing_group(Ui *ui)
+{
+    size_t first = ui->chat.count;
+    add_item(&ui->chat, "{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\",\"call_id\":\"a\"}");
+    add_item(&ui->chat, "{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":\"old\"}");
+    ui_draw(ui);
+    ui->expanded[0] = ui->tool_rows[0];
+    ui->expanded_count = 1;
+    CHECK(ui->expanded[0].first == first && ui->expanded[0].end == first + 1);
+    ui->turn.working = true;
+    add_item(&ui->chat, "{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\",\"call_id\":\"b\"}");
+    ui_draw(ui);
+    CHECK(ui->tool_rows[1].first == first && ui->tool_rows[1].end == first + 3);
+    add_item(&ui->chat, "{\"type\":\"function_call_output\",\"call_id\":\"b\",\"output\":\"new\"}");
+    ui->turn.working = false;
+    for (int mode = 0; mode < 2; mode++) {
+        // Open by clicking the original summary, then by Ctrl-O.
+        ui->theme.tool_compact = mode == 0;
+        ui->expanded_count = mode == 0 ? 1 : 0;
+        ui_draw(ui);
+        for (int row = 0; row < 4; row++) {
+            CHECK(ui->tool_rows[row].first == first && ui->tool_rows[row].end == first + 3);
+        }
+        ui->expanded[0] = ui->tool_rows[0];
+        ui->expanded_count = mode == 0 ? 0 : 1;
+        ui_draw(ui);
+        CHECK(ui->tool_rows[0].first == first && ui->tool_rows[0].end == first + 3);
+        CHECK(!ui->tool_rows[1].end);
+        buf_clear(&ui->frame);
+        screen_invalidate(&ui->screen);
+        CHECK(screen_render(&ui->screen, &ui->frame) && contains(&ui->frame, "Ran 2 shell commands"));
+    }
+}
+
 // Drive the real event and layout path without a terminal or a runner.
 void test_ui_frame(void)
 {
@@ -21,9 +55,34 @@ void test_ui_frame(void)
         CHECK(!strcmp(ui->fragment, "Checking routes"));
         ui_draw(ui);
         CHECK(ui->view_rows > 0 && ui->collected.count > 0);
+        CHECK(buf_append_str(&ui->running_tool, "write src/routes.c"));
+        ui->tool_started_ms = monotonic_ms();
+        ui_draw(ui);
+        CHECK(screen_render(&ui->screen, &ui->frame) && contains(&ui->frame, "Writing file"));
+        buf_clear(&ui->frame);
         // A response boundary keeps the summary; a new turn clears it.
         ui_clear_response(ui);
         CHECK(!ui->stream_reasoning.length && !strcmp(ui->fragment, "Checking routes"));
+        long long next = ui->fragment_started_ms + 1000;
+        CHECK(buf_append_str(&ui->stream_reasoning, "Testing routes"));
+        ui_update_fragment(ui, next);
+        CHECK(!strcmp(ui->outgoing_fragment, "Checking routes"));
+        CHECK(ui->fragment_started_ms == next + 150);
+        CHECK(buf_append_str(&ui->stream_reasoning, " again"));
+        ui_update_fragment(ui, next + 50);
+        CHECK(ui->fragment_started_ms == next + 150 && !strcmp(ui->fragment, "Testing routes again"));
+        CHECK(buf_append_str(&ui->stream_reasoning, "\n\nChecking results"));
+        ui_update_fragment(ui, next + 1200);
+        CHECK(!strcmp(ui->outgoing_fragment, "Testing routes again") && ui->fragment_rewind_ms == 200);
+        const char answer[] = "{\"kind\":\"text\",\"text\":\"Here it is\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}";
+        ui_on_event_line(ui, answer, strlen(answer));
+        CHECK(ui->stream_text.length && !ui->fragment[0] && !ui->fragment_rewind_ms);
+        ui_clear_response(ui);
+        CHECK(buf_append_str(&ui->running_tool, "read src/routes.c"));
+        ui_draw(ui);
+        const char done[] = "{\"kind\":\"tool_done\",\"text\":\"\",\"detail\":\"\",\"input\":0,\"cached\":0,\"output\":0}";
+        ui_on_event_line(ui, done, strlen(done));
+        CHECK(!strcmp(ui->outgoing_fragment, "Reading file…") && ui->fragment_rewind_ms > 0);
         ui_begin_turn(ui, monotonic_ms());
         CHECK(!ui->fragment[0]);
         ui->turn.working = false;
@@ -74,6 +133,7 @@ void test_ui_frame(void)
         ui->scroll = 0;
         ui_restore_scroll(ui);
         CHECK(ui->scroll == 0);
+        test_growing_group(ui);
     } else {
         CHECK(false);
     }

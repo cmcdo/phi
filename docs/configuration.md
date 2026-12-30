@@ -26,6 +26,14 @@ If `phi.config` doesn't exist, Phi still reads the old `theme` and `bindings`
 files. The first settings change copies those values into `phi.config` without
 modifying the old files. Once `phi.config` exists it takes precedence, even if empty.
 
+## Tool rounds
+
+`agent.max_rounds 0` is the default: no limit. To restore the previous cap,
+use `agent.max_rounds 500`. Phi reads it at the start of each turn. A model
+response calling one or more tools counts as one round. Compaction and
+steering don't reset the count. At the limit Phi saves the tool results
+and stops before asking the model again.
+
 ## Appearance
 
 `theme NAME` selects a theme from `themes/` or the built-in `phi`. `/theme NAME`
@@ -51,6 +59,13 @@ again, or clear the draft to discard it. A steer stays queued until Phi saves it
 the transcript. If the runner crashes, `/resume` runs any remaining queued
 work without adding the saved steer to the transcript twice.
 `/queue` messages wait for a separate turn and are not recalled by `↑`.
+
+From another terminal, `phi send ID "correction"` works like Enter. It starts
+a turn if idle, or steers between tool rounds without interrupting a running
+tool. If the turn finishes first, the message runs as a new turn.
+`phi queue ID "next task"` always requests a separate turn, like `/queue`.
+Both commands return after submission. For attachments or `--model` or
+`--effort` overrides on a busy chat, use `phi queue`.
 
 Drag to select transcript text. Hold at the top or bottom edge to scroll,
 move back inside to pause, and release to copy the entire selection.
@@ -89,14 +104,25 @@ or ID, including folded sections. Enter keeps the filter; Esc clears it.
 `r` sets a replacement title. Enter saves, an empty name restores the original,
 and Esc cancels. Names are stored separately from conversation history.
 
+In non-temporary chats, agents can call the read-only `board` tool to find
+other chats, including background agents. `query` searches titles, directories
+and IDs; `state` filters by `working`, `new`, `failed` or `idle`. Results use
+the board's ordering and 200-chat cutoff, ten matches per page (`offset` skips
+matches). The current chat and temporary chats are excluded.
+
+Only when called, the tool returns IDs, titles, working directories, states,
+stars and modification times to the requesting chat and its model. A title
+can be the first line of a prompt. The tool cannot retrieve transcripts,
+mark chats seen or send messages.
+
 `/term` opens a centered terminal over the chat. Each Phi window has one
 interactive `$SHELL`, started in the current chat's directory. Ctrl-\ hides it; `/term` resumes it, even after switching chats.
 Type `exit` to close it. Shell input and output are not added to the chat.
 The shell lasts only until it exits or Phi quits or restarts.
 
-Terminal support is optional. Build Soot's `build/libsoot-core.a` in `~/soot`
-then `/restart`, or use `make SOOT_DIR=/path/to/soot`. `make SOOT_CORE=`
-builds without the terminal.
+The terminal is a small one for shell commands (`TERM=vt100`). It handles
+basic cursor movement, colors and line editing, not full-screen applications
+or scrollback.
 
 ## Asking Phi to restart
 

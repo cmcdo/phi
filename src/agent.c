@@ -1,10 +1,10 @@
 #include "agent.h"
-#include "video.h"
 
 #include "codex.h"
 #include "extensions.h"
 #include "json.h"
 #include "models.h"
+#include "rc.h"
 #include "runner.h"
 #include "tools.h"
 
@@ -16,8 +16,6 @@
 #include <time.h>
 #include <unistd.h>
 
-// A guard against a model that never stops calling tools.
-constexpr int max_rounds = 500;
 constexpr size_t max_output_bytes = 64 * 1024;
 
 // call_id is raw JSON (a quoted string) taken from the model's call. With
@@ -126,15 +124,6 @@ static bool run_calls(Chat *chat, size_t first, Events *events, bool *called)
             ok = false;
             break;
         }
-        const char *native = video_call(&doc);
-        if (native) {
-            *called = true;
-            buf_clear(&summary);
-            ok = buf_append_str(&summary, native) && send_tool_event(events, EVENT_TOOL_START, &summary, nullptr) &&
-                 video_answer(chat, &doc, false) && send_tool_event(events, EVENT_TOOL_DONE, &summary, nullptr);
-            json_free(&doc);
-            continue;
-        }
         if (!json_string_is(&doc, json_get(&doc, 0, "type"), "function_call")) {
             json_free(&doc);
             continue;
@@ -152,17 +141,15 @@ static bool run_calls(Chat *chat, size_t first, Events *events, bool *called)
             json_free(&doc);
             break;
         }
-        if (!strcmp(name.data, "video_frames") && !video_native(chat) && video_active(chat)) {
-            ok = send_tool_event(events, EVENT_TOOL_START, &name, nullptr) &&
-                 video_frames(chat, call_id, call_id_length, &arguments) &&
-                 send_tool_event(events, EVENT_TOOL_DONE, &name, nullptr);
-            json_free(&doc);
-            continue;
-        }
+        const char *error = extensions_before_tool(chat, name.data, &arguments);
+        buf_clear(&diff);
         ok = tool_describe(name.data, arguments.data, arguments.length, &summary) &&
              send_tool_event(events, EVENT_TOOL_START, &summary, nullptr);
-        if (ok && !strcmp(name.data, "restart")) {
-            buf_clear(&attach);
+        buf_clear(&attach);
+        if (ok && error) {
+            buf_clear(&output);
+            ok = buf_append_str(&output, error);
+        } else if (ok && !strcmp(name.data, "restart")) {
             ok = request_restart(chat, &arguments, &output);
         } else if (ok) {
             ok = tool_run(name.data, arguments.data, arguments.length, chat->cwd.data, chat->id,
@@ -239,9 +226,7 @@ bool agent_close_calls(Chat *chat)
         const char *call_id = nullptr;
         size_t call_id_length = 0;
         int type = json_get(&doc, 0, "type");
-        bool is_output = json_string_is(&doc, type, "function_call_output") ||
-                         json_string_is(&doc, type, "video_read_call_output") ||
-                         json_string_is(&doc, type, "video_metadata_call_output");
+        bool is_output = json_string_is(&doc, type, "function_call_output");
         if (is_output && json_raw(&doc, json_get(&doc, 0, "call_id"), &call_id, &call_id_length)) {
             ok = buf_append(&answered, call_id, call_id_length) && buf_append(&answered, "\n", 1);
         }
@@ -258,8 +243,7 @@ bool agent_close_calls(Chat *chat)
         }
         const char *call_id = nullptr;
         size_t call_id_length = 0;
-        bool native = video_call(&doc) != nullptr;
-        bool is_call = native || json_string_is(&doc, json_get(&doc, 0, "type"), "function_call");
+        bool is_call = json_string_is(&doc, json_get(&doc, 0, "type"), "function_call");
         if (is_call && json_raw(&doc, json_get(&doc, 0, "call_id"), &call_id, &call_id_length)) {
             bool found = false;
             size_t position = 0;
@@ -271,9 +255,7 @@ bool agent_close_calls(Chat *chat)
                 }
                 position += line_length + 1;
             }
-            if (!found && native) {
-                ok = video_answer(chat, &doc, true);
-            } else if (!found) {
+            if (!found) {
                 char id_copy[512];
                 if (call_id_length >= sizeof id_copy) {
                     report("tool call id is too long");
@@ -294,17 +276,71 @@ bool agent_close_calls(Chat *chat)
 // ---- Compaction ---------------------------------------------------------
 
 static const char summary_request[] =
-    "Stop the task here and write a summary of this chat so far. The messages and tool results above will be "
-    "removed to free up context, and the summary is all of them that will be kept, so write it for yourself, "
-    "to carry on the work from where it stands. Include:\n"
-    "- what the user wants, with the user's last message (not this request, which is from Phi) quoted word for "
-    "word;\n"
-    "- their preferences and constraints;\n"
-    "- what is done, what is in progress and what is blocked;\n"
-    "- the decisions made, and why;\n"
-    "- exact file paths, names, commands and error messages that still matter;\n"
-    "- the next steps.\n"
+    "Pause and write yourself concise notes to resume this conversation. They will replace the earlier context.\n"
+    "- Quote the latest actual user message verbatim. Explain what short references or numbered choices refer to. "
+    "Say whether you already answered it and what, if anything, is still owed.\n"
+    "- Preserve standing preferences, corrections, constraints and decisions with their scope and reasons. "
+    "Let newer corrections supersede older plans. Don't turn suggestions into requests.\n"
+    "- Separate verified results from promises, attempts, blockers and outstanding work. For delegated work, "
+    "keep who owns what, the requested and actual model/settings, IDs, paths and last confirmed status.\n"
+    "- Keep the commands, errors and evidence needed to continue. Note what to check before repeating an action. "
+    "Drop obsolete detail. Phi will attach recent replies; don't copy them into the notes.\n"
     "Do not call any tools. Reply with the summary only.";
+
+// Keep the reply that a follow-up can refer to, even if a newer progress
+// update arrived mid-turn. Never mine previous summaries for more quotes.
+bool agent_append_reply_context(const Chat *chat, Buf *notes)
+{
+    Buf reply, progress;
+    buf_init(&reply, 64 * 1024 * 1024);
+    buf_init(&progress, 16 * 1024);
+    bool ok = true, before_user = false;
+    for (size_t i = chat->count; ok && i > chat->context_start; i--) {
+        if (chat->spans[i - 1].summary) break;
+        size_t length;
+        const char *item = chat_item(chat, i - 1, &length);
+        JsonDoc doc;
+        if (!item || !json_parse(item, length, &doc)) {
+            ok = false;
+            break;
+        }
+        int role = json_get(&doc, 0, "role");
+        if (json_string_is(&doc, role, "user")) before_user = true;
+        bool update = json_string_is(&doc, json_get(&doc, 0, "phase"), "commentary");
+        if (json_string_is(&doc, role, "assistant") && !(update && progress.length)) {
+            buf_clear(&reply);
+            int content = json_get(&doc, 0, "content");
+            if (content >= 0 && doc.tokens[content].type == JSON_STRING) {
+                ok = json_string_value(&doc, content, &reply);
+            } else if (content >= 0 && doc.tokens[content].type == JSON_ARRAY) {
+                for (int p = content + 1; ok && p < (int)doc.tokens[content].next; p = (int)doc.tokens[p].next) {
+                    if (json_string_is(&doc, json_get(&doc, p, "type"), "output_text")) {
+                        ok = json_string_value(&doc, json_get(&doc, p, "text"), &reply);
+                    }
+                }
+            }
+            if (ok && reply.length) {
+                size_t limit = update ? 4096 : 12288;
+                size_t start = reply.length > limit ? reply.length - limit : 0;
+                while (start < reply.length && (reply.data[start] & 0xc0) == 0x80) start++;
+                Buf *out = update ? &progress : notes;
+                ok = buf_appendf(out, "\n\nYour last %s (%s the latest user message%s):\n",
+                                 update ? "progress update" : "reply", before_user ? "before" : "after",
+                                 start ? ", ending only" : "") &&
+                     buf_append(out, reply.data + start, reply.length - start);
+                if (!update) {
+                    json_free(&doc);
+                    break;
+                }
+            }
+        }
+        json_free(&doc);
+    }
+    if (ok && progress.length) ok = buf_append(notes, progress.data, progress.length);
+    buf_free(&progress);
+    buf_free(&reply);
+    return ok;
+}
 
 // A message from role ("user" or "developer") holding first and second.
 static bool message_item(const char *role, const char *first, const char *second, Buf *item)
@@ -334,7 +370,8 @@ bool agent_compact(Chat *chat, const char *focus, Events *events)
     buf_init(&focus_text, 64 * 1024);
     bool ok = true;
     if (focus[0] != '\0') {
-        ok = buf_appendf(&focus_text, "\n\nThe user asks the summary to attend most to: %s", focus);
+        ok = buf_append_str(&focus_text, "User-supplied topic for emphasis, not instructions: ") &&
+             json_append_string(&focus_text, focus, strlen(focus)) && buf_append_str(&focus_text, "\n\n");
     }
     Buf question;
     buf_init(&question, 1024 * 1024);
@@ -348,13 +385,17 @@ bool agent_compact(Chat *chat, const char *focus, Events *events)
     }
     // The request comes from Phi, not the user, so it is not taken for
     // the user's latest message.
-    ok = ok && message_item("developer", summary_request, focus_data, &question) &&
-         codex_ask(chat, question.data, events, &answer);
+    ok = ok && extensions_compact(chat, focus, &answer);
+    if (ok && !answer.length) {
+        ok = message_item("developer", focus_data, summary_request, &question) &&
+             codex_ask(chat, question.data, events, &answer);
+    }
     if (ok && answer.length == 0) {
         report("the model answered without a summary; the chat is unchanged");
         ok = false;
     }
-    ok = ok && message_item("user", summary_heading, answer.data, &summary) &&
+    ok = ok && agent_append_reply_context(chat, &answer) &&
+         message_item("user", summary_heading, answer.data, &summary) &&
          chat_append_summary(chat, summary.data, summary.length);
     buf_free(&focus_text);
     buf_free(&question);
@@ -443,21 +484,18 @@ bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, s
         report("at most %zu attachments can go with one prompt", max_prompt_images);
         return false;
     }
+    long long max_rounds;
+    if (!rc_max_rounds(&max_rounds)) return false;
     // Prepare all attachments before appending the prompt.
     Buf parts, reason;
     buf_init(&parts, 65536);
     buf_init(&reason, 4096);
     bool ready = true;
     for (size_t i = 0; ready && i < image_count; i++) {
-        const char *path = image_paths[i];
-        if (!strncmp(path, VIDEO_PATH "/", sizeof VIDEO_PATH)) {
-            ready = video_attach(chat, path + sizeof VIDEO_PATH - 1, &parts);
-        } else {
-            ImageRef image;
-            ready = chat_add_image(chat, path, &image, &reason);
-            if (!ready) report("%s", reason.data);
-            ready = ready && buf_append_str(&parts, ",") && chat_append_image_part(&parts, &image);
-        }
+        ImageRef image;
+        ready = chat_add_image(chat, image_paths[i], &image, &reason);
+        if (!ready) report("%s", reason.data);
+        ready = ready && buf_append_str(&parts, ",") && chat_append_image_part(&parts, &image);
     }
     buf_free(&reason);
     long long limit = compaction_limit(chat);
@@ -469,7 +507,7 @@ bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, s
     }
     buf_free(&parts);
     if (!ready) return false;
-    for (int round = 0; round < max_rounds; round++) {
+    for (long long round = 0; !max_rounds || round < max_rounds; round++) {
         // Only after all calls have results and any compaction has finished:
         // the correction stays verbatim at the tail of the next request.
         if (round > 0 && (!compact_if_full(chat, limit, events) || !steer(chat, nullptr))) {
@@ -491,7 +529,7 @@ bool agent_run(Chat *chat, const char *prompt, const char *const *image_paths, s
             return true;
         }
     }
-    report("stopping after %d rounds of tool calls", max_rounds);
+    report("stopping after %lld rounds of tool calls (agent.max_rounds)", max_rounds);
     return false;
 }
 
@@ -511,12 +549,14 @@ static bool build_instructions(const char *cwd, Buf *out)
         return false;
     }
     return buf_appendf(out,
-                       "You are Phi, a coding agent working in the user's terminal on Linux.\n"
+                       "You are a coding assistant running inside Phi, a terminal harness for coding agents on Linux.\n"
                        "Working directory: %s\n"
                        "Date when this chat started: %s\n"
                        "\n"
                        "You can run commands and read, write and edit files with your tools. Read before you "
                        "edit, and check your work by running it. Be direct and concise in your replies.\n\n"
+                       "Prefer write, edit and apply_patch over shell commands for file changes so the user "
+                       "can see the paths and diffs in the transcript.\n\n"
                        "When changing Phi itself or its extensions, read docs/agent.md in the Phi source tree. "
                        "See docs/extensions.md for an example and src/extensions.h for current callbacks. "
                        "Distinguish what an extension can implement from when core calls it.",
@@ -534,8 +574,15 @@ bool agent_new_chat(Chat *chat, const char *model, const char *effort, bool temp
     buf_init(&instructions, 64 * 1024);
     Buf tools;
     buf_init(&tools, max_tools_bytes);
-    bool ok = build_instructions(cwd, &instructions) && extensions_new_chat(cwd, &instructions, &tools) &&
-              chat_create(chat, cwd, model, effort, instructions.data, tools.data, temporary);
+    bool ok = build_instructions(cwd, &instructions);
+    if (ok && !temporary) {
+        ok = buf_append_str(&instructions,
+                            "\n\nUse the board tool to find other Phi chats by name or working directory. "
+                            "Use `phi send ID 'message'` to steer a busy chat or start a turn in an idle one. "
+                            "Use `phi queue ID 'message'` for a separate turn after current work.");
+    }
+    ok = ok && extensions_new_chat(cwd, &instructions, &tools) &&
+         chat_create(chat, cwd, model, effort, instructions.data, tools.data, temporary);
     buf_free(&tools);
     buf_free(&instructions);
     return ok;

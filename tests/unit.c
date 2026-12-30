@@ -129,7 +129,7 @@ int main(int argc, char **argv)
     test_local_replay();
     test_images();
     test_saved_request();
-    test_video_context();
+    test_legacy_attachment();
     test_theme();
     test_motion();
     test_theme_effects();

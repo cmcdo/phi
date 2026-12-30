@@ -73,9 +73,24 @@ callback, see the [agent guide](agent.md). Choose only what you need:
   `chat_append_tagged` and `chat_item_tag` can identify a mode's committed
   messages without changing the model item. Branches copy content but not tags.
 - `.prompt` adds context once the user message enters the worker’s context.
+  Phi saves nonempty output as a developer message. Quote retrieved text
+  and label its source so the model can distinguish data from instructions.
   It can run before a prompt is retracted; avoid irreversible side effects.
   `.response` observes
   newly saved assistant items before tool dispatch. Both run in the worker.
+- `.before_tool(chat, name, arguments)` runs before each model-requested
+  tool in the normal agent loop, including built-ins, extension tools and
+  restart. Return true to allow the next check, false to
+  skip execution and return an error for that call. Other calls continue.
+  This isn't a sandbox: it doesn't intercept shell internals, direct C
+  calls or custom modes.
+- `.compact(chat, focus, summary)` runs for manual and automatic compaction.
+  `focus` is the user's topic or an empty string. Read the active items from
+  `chat->context_start` to `chat->count` (exclusive). Return true with plain
+  text in `summary` to replace the model-generated notes, true with an empty
+  buffer to defer, or false to abort. The first nonempty result in folder
+  order wins. If all defer, Phi asks the model as usual. Phi still appends
+  recent replies, saves the compaction and manages the context boundary.
 - `.local_model` and `.local_port` register a loopback Responses server.
   For example, `.local_model = "loyal", .local_port = 8080` adds `local:loyal`
   to `/model ` completion and `phi models` after rebuild. No server probe is

@@ -99,6 +99,18 @@ void ui_refresh_chat(Ui *ui)
     }
 }
 
+// Retrace only the visible part, four times faster than the reveal.
+static void rewind_fragment(Ui *ui, const char *label, long long visible_ms, long long now_ms)
+{
+    int columns = text_width(label, strlen(label));
+    int reveal = columns < 40 ? columns * 40 : 1600;
+    ui->fragment_rewind_ms = (visible_ms < reveal ? visible_ms : reveal) / 4;
+    strcpy(ui->outgoing_fragment, label);
+    ui->fragment_started_ms = now_ms + ui->fragment_rewind_ms;
+    ui->fragment_wait_ms = ui->fragment_started_ms - ui->turn.started_ms;
+    if (ui->fragment_wait_ms < 0) ui->fragment_wait_ms = 0;
+}
+
 // One turn can span many response streams and tool calls. Cache the latest
 // nonempty summary separately; only a new line restarts its reveal.
 void ui_update_fragment(Ui *ui, long long now_ms)
@@ -111,11 +123,8 @@ void ui_update_fragment(Ui *ui, long long now_ms)
     while (start && (unsigned char)buf->data[start - 1] <= ' ') start--;
     while (start && buf->data[start - 1] != '\n' && buf->data[start - 1] != '\r') start--;
     if (!ui->fragment[0] || ui->fragment_line != start) {
-        ui->fragment_wait_ms = 0;
-        if (!ui->fragment[0] && now_ms > ui->fragment_started_ms) {
-            ui->fragment_wait_ms = now_ms - ui->fragment_started_ms;
-        }
-        ui->fragment_started_ms = now_ms;
+        long long age = now_ms - ui->fragment_started_ms;
+        if (age >= 0) rewind_fragment(ui, ui->fragment, age, now_ms);
     }
     ui->fragment_line = start;
     strcpy(ui->fragment, line);
@@ -131,6 +140,11 @@ void ui_on_event_line(Ui *ui, const char *line, size_t length)
     switch (event.kind) {
     case EVENT_TEXT:
         kept = buf_append(&ui->stream_text, event.text, event.text_length);
+        if (ui->stream_text.length && ui->fragment[0]) {
+            ui->fragment[0] = '\0';
+            ui->fragment_started_ms = ui->turn.started_ms;
+            ui->fragment_rewind_ms = ui->fragment_wait_ms = 0;
+        }
         break;
     case EVENT_REASONING:
         kept = buf_append(&ui->stream_reasoning, event.text, event.text_length);
@@ -159,9 +173,14 @@ void ui_on_event_line(Ui *ui, const char *line, size_t length)
         buf_clear(&ui->running_tool);
         kept = buf_append(&ui->running_tool, event.text, event.text_length);
         ui->tool_started_ms = monotonic_ms();
+        ui->tool_action_shown = false;
         break;
     case EVENT_TOOL_DONE:
         ui_refresh_chat(ui);
+        if (ui->tool_action_shown && ui->running_tool.length) {
+            rewind_fragment(ui, ui_tool_action(ui->running_tool.data), 1600, monotonic_ms());
+            ui->fragment[0] = '\0';
+        }
         buf_clear(&ui->running_tool);
         break;
     case EVENT_NOTICE:
@@ -217,6 +236,7 @@ void ui_begin_turn(Ui *ui, long long started_ms)
     ui->turn.started_ms = started_ms;
     ui->fragment_started_ms = started_ms;
     ui->fragment_wait_ms = 0;
+    ui->fragment_rewind_ms = 0;
     ui->fragment[0] = '\0';
     ui->turn.stops_sent = 0;
     ui->turn.first_word = 0;
@@ -264,7 +284,7 @@ const char *ui_extension_status(const ExtensionEntry *entry)
 
 bool ui_can_edit_steering(const Ui *ui)
 {
-    return ui->steering.latest.length && !ui->editor.text.length && !ui->image_count &&
+    return ui->steering.latest.length && !ui->editor.text.length &&
            !ui->mode_owner && ui->editor.mode == MODE_INSERT;
 }
 

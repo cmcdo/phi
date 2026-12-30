@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -130,6 +131,23 @@ static bool access_rc(const char *key, Buf *values, const char *old, const char 
 bool rc_values(const char *key, Buf *values)
 {
     return access_rc(key, values, nullptr, nullptr);
+}
+
+bool rc_max_rounds(long long *limit)
+{
+    Buf value;
+    buf_init(&value, rc_limit);
+    *limit = 0;
+    bool ok = rc_values("agent.max_rounds", &value);
+    if (ok && value.length) {
+        char *end;
+        errno = 0;
+        *limit = strtoll(value.data, &end, 10);
+        ok = !errno && end != value.data && end == value.data + value.length - 1 && *limit >= 0;
+    }
+    buf_free(&value);
+    if (!ok) report("check phi.config: expected one nonnegative integer for agent.max_rounds");
+    return ok;
 }
 
 bool rc_update(const char *key, const char *old, const char *value)

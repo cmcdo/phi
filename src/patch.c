@@ -660,6 +660,12 @@ static bool parse_patch(Parser *parser)
             change->kind = CHANGE_ADD;
             ok = read_path(parser, add_prefix, change->shown, change->path, sizeof change->path) &&
                  parse_add(parser, change);
+            struct stat info;
+            if (ok && parser->diff && !parser->change_count && parser->at == parser->end &&
+                lstat(change->path, &info) < 0 && errno == ENOENT &&
+                !edit_preview(parser->diff, &(Buf){}, &change->content, 0, 0, change->content.length)) {
+                buf_clear(parser->diff);
+            }
         } else if (starts_with(line, delete_prefix)) {
             change->kind = CHANGE_DELETE;
             ok = read_path(parser, delete_prefix, change->shown, change->path, sizeof change->path);

@@ -23,7 +23,7 @@ your configuration without sending a prompt.
 | Saved chats, refresh, history index, run records | [chat.c](unit/chat.c) |
 | Branching, steering, runner lifetime, publication, events | [runner.c](unit/runner.c) |
 | Tools, patches, background jobs | [tools.c](unit/tools.c) |
-| Saved request bytes, replay, images, video context | [media.c](unit/media.c) |
+| Saved request bytes, replay, images, legacy attachments | [media.c](unit/media.c) |
 | Theme parsing, palette, animation | [theme.c](unit/theme.c) |
 | Transcript blocks, wrapping, tables, tool output | [transcript.c](unit/transcript.c) |
 | UI frames, terminal diffs, cursor state | [screen.c](unit/screen.c) |
@@ -43,8 +43,10 @@ Keep the `job` and `run` entry points: the suite launches itself as a child.
   See [offline previews](../docs/preview.md) for comparing frames. The preview
   and terminal share `ui_state.c` and `ui_draw.c`; the preview does not run the
   terminal input loop.
-- **Video:** `python3 tests/video.py` builds a temporary client and uses a
-  loopback mock server. It needs `ffmpeg` and `ffprobe`.
 - **Chat benchmark:** `make build/bench_chat` only builds the diagnostic.
-  [Running it](../docs/benchmarks.md) requires a saved chat and opens a real
+  Running it requires a saved chat and opens a real
   TLS connection. It is not part of `make check`.
+- **Terminal:** after `make phi`, run `python3 tests/shell.py ./phi` to test
+  `/term` in a real PTY.
+- **Offline UI benchmark:** `python3 tests/bench_ui.py` measures startup time
+  and memory on Linux using synthetic chats with 0 and 400 turns.

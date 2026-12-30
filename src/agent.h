@@ -10,8 +10,10 @@ constexpr char default_model[] = "gpt-6-luna";
 constexpr char default_effort[] = "low";
 constexpr long long compact_percent = 90;
 // What a compaction's summary item says before the summary itself.
-constexpr char summary_heading[] = "This chat was compacted to free up context. Here is the summary you wrote of the "
-                                   "conversation before this point:\n\n";
+constexpr char summary_heading[] = "Here are your notes from earlier in this conversation:\n\n";
+
+// Append recent user-visible assistant words to the generated notes.
+[[nodiscard]] bool agent_append_reply_context(const Chat *chat, Buf *notes);
 
 // Has the model summarise the chat so far, focusing on focus if it is not
 // empty, and appends the summary as a compaction: later requests send the

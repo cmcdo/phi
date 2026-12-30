@@ -2,7 +2,6 @@
 #include "agent.h"
 #include "codex.h"
 #include "tools.h"
-#include "video.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -61,40 +60,36 @@ void test_saved_request(void)
     CHECK(chat_delete(id));
 }
 
-void test_video_context(void)
+void test_legacy_attachment(void)
 {
     Chat chat;
     CHECK(chat_create(&chat, test_directory, "gpt-6.3-astra", "low", "i", "[]", false));
     char parent[32];
     snprintf(parent, sizeof parent, "%s", chat.id);
-    const char user[] = "{\"type\":\"message\",\"role\":\"user\",\"content\":[" VIDEO_REF
+    const char user[] = "{\"type\":\"message\",\"role\":\"user\",\"content\":["
+                        "{\"type\":\"input_video_reference\",\"execution\":\"client\",\"video_id\":\""
                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.vid\"}]}";
-    const char call[] = "{\"type\":\"video_read_call\",\"execution\":\"client\",\"call_id\":\"c\"}";
     char path[4200];
     CHECK(mkdir(chat.images_dir, 0700) == 0);
     const char binding[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.vid";
     snprintf(path, sizeof path, "%s/%s", chat.images_dir, binding);
     CHECK(write_test_file(path, (const unsigned char *)"private", 7));
-    CHECK(!video_active(&chat));
     CHECK(chat_append_item(&chat, user, strlen(user)));
     HttpSink remote;
     Buf body;
     buf_init(&body, 4096);
     http_sink_init(&remote, capture_send, &body);
     CHECK(codex_write_body(&chat, nullptr, &remote));
-    CHECK(memmem(remote.buffer, remote.used, "video_frames", 12));
+    CHECK(!memmem(remote.buffer, remote.used, "video_frames", 12));
     CHECK(memmem(remote.buffer, remote.used, binding, strlen(binding)));
     CHECK(!memmem(remote.buffer, remote.used, "video_read", 10));
     CHECK(!memmem(remote.buffer, remote.used, "input_video_reference", 21));
     buf_free(&body);
-    CHECK(chat_set_settings(&chat, "local:gpt-6.3-astra", "low"));
-    CHECK(chat_append_item(&chat, call, strlen(call)));
-    CHECK(agent_close_calls(&chat) && agent_close_calls(&chat) && chat.count == 3);
     char branch[32];
     CHECK(chat_branch(&chat, 0, branch));
     chat_close(&chat);
     CHECK(chat_delete(parent));
-    CHECK(chat_open(&chat, branch) && video_active(&chat));
+    CHECK(chat_open(&chat, branch));
     snprintf(path, sizeof path, "%s/%s", chat.images_dir, binding);
     CHECK(access(path, F_OK) == 0);
     HttpSink sink;
@@ -102,11 +97,8 @@ void test_video_context(void)
     buf_init(&wire, 4096);
     http_sink_init(&sink, capture_send, &wire);
     CHECK(codex_write_body(&chat, nullptr, &sink));
-    CHECK(memmem(sink.buffer, sink.used, "video_read_call_output", 22));
-    CHECK(memmem(sink.buffer, sink.used, "\"tools\":[{\"type\":\"video_read\"", 29));
     CHECK(!memmem(sink.buffer, sink.used, "private", 7));
     CHECK(chat_append_summary(&chat, "{}", 2));
-    CHECK(!video_active(&chat));
     http_sink_init(&sink, capture_send, &wire);
     CHECK(codex_write_body(&chat, nullptr, &sink));
     CHECK(!memmem(sink.buffer, sink.used, "video_read", 10));

@@ -5,7 +5,6 @@
 #include "runner.h"
 #include "term.h"
 #include "tools.h"
-#include "video.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -130,7 +129,7 @@ static void restart(Ui *ui, bool automatic);
 static bool allow_agent_restart(Ui *ui, const char *id)
 {
     if (!ui->has_chat || strcmp(id, ui->chat.id) || ui->temporary || ui->chat.temporary ||
-        ui->editor.text.length || ui->image_count || ui->shell.session || ui->board.open || ui->extensions.open ||
+        ui->editor.text.length || ui->shell.session || ui->board.open || ui->extensions.open ||
         ui->selecting_rows || ui->chord_length || ui->keys.in_paste || runner_has_queued(id)) {
         ui_add_notice_str(ui, BLOCK_NOTICE, "automatic restart skipped to keep your session intact; use /restart when ready");
         return false;
@@ -267,19 +266,11 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
     if (!ensure_chat(ui)) {
         return false;
     }
-    const char *images[max_prompt_images];
-    size_t image_count = 0;
-    if (kind != WORK_COMPACT) {
-        for (size_t i = 0; i < ui->image_count; i++) {
-            images[i] = ui->images[i];
-        }
-        image_count = ui->image_count;
-    }
     Buf payload;
     buf_init(&payload, 64 * 1024 * 1024);
     if (ui->mode_owner) {
         const Extension *ext = ui->mode_owner;
-        if (!from_editor || image_count) {
+        if (!from_editor) {
             ui_add_notice_str(ui, BLOCK_ERROR, "This mode only accepts typed text. Leave the mode first.");
             return false;
         }
@@ -295,7 +286,7 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
         }
         kind = WORK_EXTENSION;
     }
-    Work work = {kind, payload.data ? payload.data : text, ui->model, ui->effort, images, image_count};
+    Work work = {kind, payload.data ? payload.data : text, ui->model, ui->effort, nullptr, 0};
     bool behind = ui_turn_running(ui);
     char token[32];
     bool offered = false;
@@ -315,8 +306,6 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
         ui->submitted.text = ui->editor.text;
         buf_init(&ui->editor.text, ui->submitted.text.limit_bytes);
         ui->submitted.after_items = ui->chat.count;
-        ui->submitted.image_count = image_count;
-        memcpy(ui->submitted.images, ui->images, image_count * sizeof ui->images[0]);
         snprintf(ui->submitted.token, sizeof ui->submitted.token, "%s", token);
     }
     // A correction consumed in the current turn shares its run record.
@@ -332,9 +321,6 @@ static bool start_turn(Ui *ui, WorkKind kind, const char *text, bool from_editor
         ui_add_notice_str(ui, BLOCK_NOTICE, "queued: it goes when the work in hand is done");
     } else {
         ui_begin_turn(ui, monotonic_ms());
-    }
-    if (kind != WORK_COMPACT) {
-        ui->image_count = 0;
     }
     ui->scroll = 0;
     return true;
@@ -377,7 +363,6 @@ static void leave_chat(Ui *ui)
     ui->done_pending = false;
     ui->done_until_ms = 0;
     ui->expanded_count = 0;
-    ui->image_count = 0;
     if (!ui->has_chat) {
         return;
     }
@@ -446,7 +431,7 @@ static const char help_keys[] =
     "Enter sends; Esc before output takes the prompt back. Shift-Enter or Ctrl-J starts a new line.\n"
     "Esc enters normal mode; there, Esc stops a turn.\n"
     "Ctrl-V in insert mode pastes text or an image path (Wayland, wl-paste).\n"
-    "Click a summary or expanded title to toggle that group. Ctrl-O toggles all tools.\n"
+    "Click a tool summary, change or job for details. Ctrl-O toggles all tools.\n"
     "Enter while working steers. Up on empty edits pending steering. /queue waits. @ completes paths.\n"
     "Drag to copy transcript text; /copy copies the last answer as Markdown.\n"
     "Ctrl-C stops a turn, or clears the prompt; Ctrl-D on an empty prompt quits.\n"
@@ -587,46 +572,6 @@ static void theme_command(Ui *ui, const char *name)
     char message[128];
     snprintf(message, sizeof message, "theme · %s", name);
     confirm(ui, message);
-}
-
-static void add_attachment(Ui *ui, const char *path, bool video)
-{
-    if (path[0] == '\0') {
-        ui_add_notice_str(ui, BLOCK_ERROR, video ? "usage: /video FILE" : "usage: /image FILE");
-        return;
-    }
-    if (ui->image_count == max_prompt_images) {
-        ui_add_notice_str(ui, BLOCK_ERROR, "no more attachments fit in one prompt");
-        return;
-    }
-    char expanded[PATH_MAX];
-    const char *home = getenv("HOME");
-    if (video && !strncmp(path, "~/", 2) && home) {
-        int n = snprintf(expanded, sizeof expanded, "%s%s", home, path + 1);
-        if (n < 0 || (size_t)n >= sizeof expanded) {
-            ui_add_notice_str(ui, BLOCK_ERROR, "that path is too long");
-            return;
-        }
-        path = expanded;
-    }
-    if (!video && !chat_file_is_image(path)) {
-        ui_add_notice_str(ui, BLOCK_ERROR, "that is not a PNG, JPEG, GIF or WebP image");
-        return;
-    }
-    // The runner works elsewhere, so it gets the full path.
-    char full[PATH_MAX];
-    if (realpath(path, full) == nullptr) {
-        char message[512];
-        snprintf(message, sizeof message, "%.400s: %s", path, strerror(errno));
-        ui_add_notice_str(ui, BLOCK_ERROR, message);
-        return;
-    }
-    if ((video && !video_tag_path(full, sizeof full)) || strlen(full) >= sizeof ui->images[0]) {
-        ui_add_notice_str(ui, BLOCK_ERROR, "that path is too long");
-        return;
-    }
-    snprintf(ui->images[ui->image_count], sizeof ui->images[0], "%s", full);
-    ui->image_count++;
 }
 
 static void copy_to_clipboard(Ui *ui, const char *text, size_t length)
@@ -832,11 +777,7 @@ static void run_command(Ui *ui, char *text)
         buf_free(&notice);
     } else if (command_is(text, "/queue")) {
         if (*argument) {
-            // A shortcut must not send images attached to the draft.
-            size_t images = ui->image_count;
-            ui->image_count = 0;
             start_turn(ui, WORK_PROMPT, argument, false);
-            ui->image_count = images;
         } else {
             ui_add_notice_str(ui, BLOCK_ERROR, "usage: /queue TEXT");
         }
@@ -885,10 +826,6 @@ static void run_command(Ui *ui, char *text)
         if (!ui->has_chat || !runner_resume(ui->chat.id)) {
             ui_add_notice_str(ui, BLOCK_ERROR, "no pending work resumed");
         }
-    } else if (command_is(text, "/image")) {
-        add_attachment(ui, argument, false);
-    } else if (command_is(text, "/video")) {
-        add_attachment(ui, argument, true);
     } else {
         const Extension *ext;
         for (size_t i = 0; (ext = extensions_command_at(i)); i++) {
@@ -950,7 +887,7 @@ static void submit(Ui *ui)
             ui_add_notice_str(ui, BLOCK_ERROR, "usage: /queue TEXT");
             return;
         }
-    } else if (ui_turn_running(ui) && ui->image_count == 0 && ui->turn.stops_sent == 0) {
+    } else if (ui_turn_running(ui) && ui->turn.stops_sent == 0) {
         kind = WORK_STEER;
     }
     if (start_turn(ui, kind, prompt, true)) {
@@ -1011,7 +948,7 @@ static void edit_steering(Ui *ui)
 
 static bool undo_send(Ui *ui, const Key *key)
 {
-    if (!ui->submitted.token[0] || ui->editor.text.length || ui->image_count ||
+    if (!ui->submitted.token[0] || ui->editor.text.length ||
         ui->board.open || ui->extensions.open || ui->shell.open) {
         return false;
     }
@@ -1034,8 +971,7 @@ static bool undo_send(Ui *ui, const Key *key)
     ui->editor.text = ui->submitted.text;
     ui->submitted.text = (Buf){};
     ui->editor.cursor = ui->submitted.cursor;
-    ui->image_count = ui->submitted.image_count;
-    memcpy(ui->images, ui->submitted.images, ui->image_count * sizeof ui->images[0]);
+
     ui_forget_submission(ui);
     ui->hover_only = false;
     update_completion(ui);
@@ -1291,8 +1227,7 @@ static bool dispatch_key(Ui *ui, const Key *key)
     if (key->kind == KEY_CONTROL && key->letter == 'c') {
         if (ui_turn_running(ui)) {
             stop_turn(ui);
-        } else if (ui->editor.text.length > 0 || ui->image_count > 0) {
-            ui->image_count = 0;
+        } else if (ui->editor.text.length > 0) {
             editor_clear(&ui->editor);
             update_completion(ui);
         } else {

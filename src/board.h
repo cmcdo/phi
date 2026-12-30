@@ -2,6 +2,7 @@
 
 #include "runner.h"
 #include "keys.h"
+#include "json.h"
 #include "screen.h"
 #include "theme.h"
 
@@ -32,6 +33,8 @@ typedef struct {
 } Board;
 
 void board_read(Board *board);
+// Read-only agent view. Never selects a chat or changes its seen marker.
+[[nodiscard]] bool board_query(const JsonDoc *args, const char *chat_id, Buf *out);
 void board_focus(Board *board);
 // True when the user wants to open the selected chat.
 bool board_input(Board *board, const Key *key, const Buf *paste);

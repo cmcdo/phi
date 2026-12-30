@@ -1,5 +1,5 @@
 // Completion for the prompt's commands: the command names, then their
-// arguments (theme names, models, effort levels, image paths). Also says
+// arguments (theme names, models, effort levels). Also says
 // which commands exist, for colouring them and for /help.
 #pragma once
 
@@ -8,7 +8,7 @@
 #include <stddef.h>
 
 constexpr int max_candidates = 64;
-// A path typed after /image is completed only up to this many bytes, so
+// An @path is completed only up to this many bytes, so
 // every completion (the folder, a 255-byte name and a slash) fits whole.
 constexpr size_t max_completed_path = 760;
 

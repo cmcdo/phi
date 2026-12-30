@@ -9,6 +9,7 @@
 #include "keys.h"
 #include "models.h"
 #include "rc.h"
+#include "tools.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -151,12 +152,18 @@ void test_rc(void)
     CHECK(bindings_load(&bindings) && bindings.count == 1);
     snprintf(path, sizeof path, "%s/phi.config", directory);
     CHECK(access(path, F_OK) != 0);
+    long long rounds;
+    CHECK(rc_max_rounds(&rounds) && rounds == 0);
     ExtensionEntry entry = {.installed = true, .name = "notes"};
     CHECK(extension_disable(&entry, true) && entry.disabled);
     Buf file;
     buf_init(&file, 4096);
     CHECK(read_file(path, &file, 4096));
     CHECK(text_is(&file, "theme phi\nbind <C-e> /extensions\ndisable notes\n"));
+    CHECK(rc_update("agent.max_rounds", nullptr, "500") && rc_max_rounds(&rounds) && rounds == 500);
+    CHECK(rc_update("agent.max_rounds", nullptr, "0") && rc_max_rounds(&rounds) && rounds == 0);
+    CHECK(rc_update("agent.max_rounds", nullptr, "-1") && !rc_max_rounds(&rounds));
+    CHECK(rc_update("agent.max_rounds", nullptr, "3x") && !rc_max_rounds(&rounds));
     const char rc[] = "# keep me\nset accent #102030\n  disable notes\n\nbind <C-e> /extensions";
     CHECK(write_file_atomic(path, rc, strlen(rc), 0600));
     CHECK(extension_disable(&entry, false) && !entry.disabled);
@@ -250,8 +257,45 @@ void test_rc(void)
     buf_free(&notice);
 }
 
+static void test_board_tool(void)
+{
+    Chat self, peer, hidden;
+    CHECK(chat_create(&self, "/board-fixture", "m", "low", "i", "[]", false));
+    CHECK(chat_create(&peer, "/board-fixture", "m", "low", "i", "[]", false));
+    CHECK(chat_create(&hidden, "/board-fixture", "m", "low", "i", "[]", true));
+    CHECK(chat_append_user(&peer, "private message", nullptr, nullptr));
+    CHECK(chat_set_title(peer.id, "Parser \"agent\""));
+    CHECK(chat_set_starred(peer.id, true));
+    CHECK(chat_record_run(peer.id, "run", 1, 2, RUN_DONE, "", 0));
+    Buf out, attach;
+    buf_init(&out, 65536);
+    buf_init(&attach, 1024);
+    const char tools[] = "[{\"name\":\"board\"}]";
+    const char *queries[] = {"{\"query\":\"BOARD-fixture\"}", "{\"query\":\"parser\",\"state\":\"new\"}"};
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(tool_run("board", queries[i], strlen(queries[i]), ".", self.id, tools, &out, &attach, nullptr));
+        CHECK(contains(&out, peer.id) && contains(&out, "\"total\":1") && contains(&out, "\"starred\":true"));
+        CHECK(!contains(&out, self.id) && !contains(&out, hidden.id) && !contains(&out, "private message"));
+        JsonDoc doc;
+        CHECK(json_parse(out.data, out.length, &doc));
+        json_free(&doc);
+    }
+    const char skip[] = "{\"query\":\"board-fixture\",\"offset\":1}";
+    CHECK(tool_run("board", skip, strlen(skip), ".", self.id, tools, &out, &attach, nullptr));
+    CHECK(text_is(&out, "{\"chats\":[],\"total\":1}"));
+    const char bad[] = "{\"state\":\"invalid\"}";
+    CHECK(tool_run("board", bad, strlen(bad), ".", self.id, tools, &out, &attach, nullptr));
+    CHECK(contains(&out, "error:") && !contains(&out, peer.id));
+    buf_free(&out);
+    buf_free(&attach);
+    chat_close(&self);
+    chat_close(&peer);
+    chat_close(&hidden);
+}
+
 void test_board(void)
 {
+    test_board_tool();
     ChatSummary chats[] = {{.title = "One"}, {.title = "Two"}, {.title = "Three"}};
     ChatState states[] = {CHAT_WORKING, CHAT_WORKING, CHAT_IDLE};
     Board board = {.chats = chats, .states = states, .count = 3, .selected = 1};
@@ -446,7 +490,9 @@ void test_complete(void)
     complete_text("/model nope", completion);
     CHECK(completion->count == 0);
 
-    // Image paths: folders and images, sorted; other files are left out.
+    CHECK(known_command_length("/image", 6) == 0);
+    CHECK(known_command_length("/video", 6) == 0);
+    // @paths include both images and ordinary files.
     char folder[600];
     snprintf(folder, sizeof folder, "%s/pictures", test_directory);
     CHECK(mkdir(folder, 0700) == 0);
@@ -461,15 +507,15 @@ void test_complete(void)
         fclose(file);
     }
     char typed[800];
-    snprintf(typed, sizeof typed, "/image %s/", folder);
+    snprintf(typed, sizeof typed, "@%s/", folder);
     complete_text(typed, completion);
-    CHECK(completion->count == 3);
+    CHECK(completion->count == 4);
     snprintf(path, sizeof path, "%s/a.jpg", folder);
     CHECK(strcmp(completion->items[0].text, path) == 0 && completion->items[0].final);
     snprintf(path, sizeof path, "%s/sub/", folder);
-    CHECK(strcmp(completion->items[2].text, path) == 0 && !completion->items[2].final);
-    CHECK(strcmp(completion->items[2].label, "sub/") == 0);
-    snprintf(typed, sizeof typed, "/image %s/.", folder);
+    CHECK(strcmp(completion->items[3].text, path) == 0 && !completion->items[3].final);
+    CHECK(strcmp(completion->items[3].label, "sub/") == 0);
+    snprintf(typed, sizeof typed, "@%s/.", folder);
     complete_text(typed, completion);
     CHECK(completion->count == 1);
     const char mention[] = "please read\n@not";

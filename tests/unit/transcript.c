@@ -108,7 +108,13 @@ void test_job_blocks(void)
     add_item(&chat, "{\"type\":\"function_call\",\"name\":\"job_start\",\"call_id\":\"e\",\"arguments\":\"{\\\"command\\\":\\\"echo new\\\"}\"}");
     add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"e\",\"output\":\"Started job 7. Its output so far:\\nnew\\n[job 7: exited with code 0]\"}");
     CHECK(transcript_block(&chat, 9, &theme, &block, &scratch, &activity) && block.status == STATUS_OK);
-    CHECK(text_is(&scratch, "Background job #7\n\nnew"));
+    CHECK(text_is(&scratch, "Background job #7\n\n"));
+    group = activity.visible;
+    activity.expanded = &group;
+    activity.expanded_count = 1;
+    CHECK(transcript_block(&chat, 9, &theme, &block, &scratch, &activity));
+    CHECK(contains(&scratch, "$ echo new\nnew"));
+    activity = (ToolActivity){};
     CHECK(transcript_block(&chat, 0, &theme, &block, &scratch, &activity) && block.status == STATUS_FAILED);
     CHECK(contains(&scratch, "last") && !contains(&scratch, "new"));
     chat_close(&chat);
@@ -170,16 +176,36 @@ void test_transcript(void)
     CHECK(chat_append_summary(&chat, summary.data, summary.length));
     buf_free(&summary);
     CHECK(transcript_block(&chat, 8, &theme, &block, &scratch, &activity));
-    CHECK(block.kind == BLOCK_SUMMARY && strcmp(block.text, "## Goal\nship it") == 0);
+    CHECK(block.kind == BLOCK_SUMMARY && !block.length);
+    ToolGroup summary_group = activity.visible;
+    CHECK(summary_group.first == 8 && summary_group.end == 9);
     Rows summary_rows;
     rows_init(&summary_rows, 80);
     CHECK(transcript_layout(&block, &theme, &summary_rows));
+    CHECK(summary_rows.count == 1 && row_is(&summary_rows, 0, " · ▸ Compaction summary"));
+    rows_clear(&summary_rows, 80);
+    activity.expanded = &summary_group;
+    activity.expanded_count = 1;
+    CHECK(transcript_block(&chat, 8, &theme, &block, &scratch, &activity));
+    CHECK(block.kind == BLOCK_SUMMARY && strcmp(block.text, "## Goal\nship it") == 0);
+    CHECK(transcript_layout(&block, &theme, &summary_rows));
     CHECK(summary_rows.count == 4);
-    CHECK(row_is(&summary_rows, 0, " \xc2\xb7 Compacted: the model now sees this summary instead of the chat above."));
+    CHECK(row_is(&summary_rows, 0, " · ▾ Compaction summary"));
     CHECK(row_is(&summary_rows, 1, ""));
     CHECK(row_is(&summary_rows, 2, "   Goal"));
     CHECK(row_is(&summary_rows, 3, "   ship it"));
     rows_free(&summary_rows);
+
+    const char legacy[] = "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\","
+                          "\"text\":\"This chat was compacted to free up context. Here is the summary you wrote of the "
+                          "conversation before this point:\\n\\nold summary\"}]}";
+    CHECK(chat_append_summary(&chat, legacy, sizeof legacy - 1));
+    CHECK(transcript_block(&chat, chat.count - 1, &theme, &block, &scratch, &activity) && !block.length);
+    summary_group = activity.visible;
+    CHECK(transcript_block(&chat, chat.count - 1, &theme, &block, &scratch, &activity));
+    CHECK(block.kind == BLOCK_SUMMARY && strcmp(block.text, "old summary") == 0);
+    activity.expanded_count = 0;
+    CHECK(transcript_block(&chat, chat.count - 1, &theme, &block, &scratch, &activity) && !block.length);
 
     CHECK(transcript_gap(&theme, BLOCK_CALL, BLOCK_RESULT) == 0);
     CHECK(transcript_gap(&theme, BLOCK_RESULT, BLOCK_CALL) == 0);
@@ -204,13 +230,12 @@ void test_transcript(void)
     CHECK(activity.commands == 1);
     ToolGroup opened = activity.group;
     CHECK(opened.first == 1 && opened.end == 2);
-    CHECK(transcript_block(&chat, 6, &other, &block, &scratch, &activity));
-    CHECK(transcript_block(&chat, 5, &other, &block, &scratch, &activity) && block.status == STATUS_FAILED);
-    activity.reads = 2;
-    activity.writes = 1;
+    CHECK(!transcript_block(&chat, 6, &other, &block, &scratch, &activity));
+    CHECK(!transcript_block(&chat, 5, &other, &block, &scratch, &activity));
+    CHECK(activity.failures == 1);
     char line[160];
     transcript_activity(&activity, line, sizeof line);
-    CHECK(strcmp(line, "Read 2 files, wrote 1 file, ran 1 shell command") == 0);
+    CHECK(strcmp(line, "Ran 2 shell commands (1 failed)") == 0);
     activity.expanded = &opened;
     activity.expanded_count = 1;
     CHECK(transcript_block(&chat, 2, &other, &block, &scratch, &activity) && strcmp(block.text, "cc x.c") == 0);
@@ -256,6 +281,21 @@ void test_transcript(void)
     CHECK(theme_parse(&other, more, strlen(more), &reason));
     CHECK(transcript_block(&chat, 2, &other, &block, &scratch, &activity));
     CHECK(strcmp(block.text, "cc x.c") == 0);
+    // A standalone call outside a group can hide its output separately.
+    size_t fresh = chat.count;
+    add_item(&chat, "{\"type\":\"function_call\",\"name\":\"bash\",\"arguments\":\"{}\",\"call_id\":\"fresh\"}");
+    CHECK(transcript_block(&chat, fresh, &other, &block, &scratch, &activity));
+    opened = activity.visible;
+    CHECK(opened.first == fresh && opened.end == fresh + 1 && opened.fold_output);
+    add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"fresh\",\"output\":\"error: failed\"}");
+    CHECK(transcript_block(&chat, fresh + 1, &other, &block, &scratch, &activity));
+    CHECK(activity.visible.first == fresh && activity.visible.fold_output);
+    activity.expanded_count = 1;
+    CHECK(!transcript_block(&chat, fresh + 1, &other, &block, &scratch, &activity));
+    CHECK(transcript_block(&chat, 2, &other, &block, &scratch, &activity));
+    CHECK(transcript_block(&chat, fresh, &other, &block, &scratch, &activity) && activity.visible.first == fresh);
+    activity.expanded_count = 0;
+    CHECK(transcript_block(&chat, fresh + 1, &other, &block, &scratch, &activity));
     // A failure keeps its exit code.
     CHECK(transcript_block(&chat, 6, &other, &block, &scratch, &activity) && strcmp(block.text, "[exit code 1]") == 0);
     other.tool_compact = true;
@@ -269,21 +309,23 @@ void test_transcript(void)
     CHECK(transcript_block(&chat, chat.count - 1, &other, &block, &scratch, &activity));
     add_item(&chat, "{\"type\":\"function_call\",\"name\":\"\",\"arguments\":\"{}\"}");
     CHECK(transcript_block(&chat, chat.count - 1, &other, &block, &scratch, &activity));
-    size_t patches = chat.count;
-    add_item(&chat, "{\"type\":\"function_call\",\"name\":\"apply_patch\",\"call_id\":\"a\",\"arguments\":\"{}\"}");
-    add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":\"M a.c\"}");
-    add_item(&chat, "{\"type\":\"function_call\",\"name\":\"apply_patch\",\"call_id\":\"b\",\"arguments\":\"{}\"}");
-    add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"b\",\"output\":\"M b.c\"}");
-    for (size_t i = chat.count; i > patches; i--) {
-        CHECK(!transcript_block(&chat, i - 1, &other, &block, &scratch, &activity));
-    }
-    opened = activity.group;
-    transcript_activity(&activity, line, sizeof line);
-    CHECK(strcmp(line, "Applied 2 patches") == 0);
+    size_t change = chat.count;
+    add_item(&chat, "{\"type\":\"function_call\",\"name\":\"apply_patch\",\"call_id\":\"a\","
+                    "\"arguments\":\"{\\\"input\\\":\\\"*** Begin Patch\\\\n*** Add File: a.c\\\\n+test\\\\n*** End Patch\\\"}\"}");
+    add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":\"A a.c\"}");
+    CHECK(!transcript_block(&chat, change + 1, &other, &block, &scratch, &activity));
+    CHECK(transcript_block(&chat, change, &other, &block, &scratch, &activity));
+    CHECK(block.kind == BLOCK_EDIT && contains(&scratch, "a.c"));
+    opened = activity.visible;
     activity.expanded_count = 1;
-    CHECK(transcript_block(&chat, patches + 1, &other, &block, &scratch, &activity));
-    CHECK(strcmp(block.text, "M a.c") == 0);
+    CHECK(transcript_block(&chat, change + 1, &other, &block, &scratch, &activity));
+    CHECK(text_is(&scratch, "A a.c"));
     activity.expanded_count = 0;
+    add_item(&chat, "{\"type\":\"function_call\",\"name\":\"read\",\"call_id\":\"b\",\"arguments\":\"{\\\"path\\\":\\\"src/foo.c\\\"}\"}");
+    add_item(&chat, "{\"type\":\"function_call_output\",\"call_id\":\"b\",\"output\":\"ok\"}");
+    CHECK(!transcript_block(&chat, change + 2, &other, &block, &scratch, &activity));
+    transcript_activity(&activity, line, sizeof line);
+    CHECK(text_is(&scratch, "") && !strcmp(line, "Read src/foo.c"));
     theme_free(&other);
     buf_free(&reason);
     chat_close(&chat);
@@ -296,7 +338,11 @@ void test_transcript(void)
     buf_init(&preview, max_diff_bytes);
     buf_init(&output, 4096);
     buf_init(&attach, 4096);
-    CHECK(run_tool("write", "{\"path\":\"preview\",\"content\":\"one\\ntwo\\nfoo = 1;\\nfour\\n\"}", &output));
+    const char write[] = "{\"path\":\"preview\",\"content\":\"one\\ntwo\\nfoo = 1;\\nfour\\n\"}";
+    CHECK(tool_run("write", write, strlen(write), test_directory, "test", "[]", &output, &attach, &preview));
+    CHECK(text_is(&preview, "+4 -0\n+1 one\n+2 two\n+3 foo = 1;\n+4 four\n"));
+    CHECK(tool_run("write", write, strlen(write), test_directory, "test", "[]", &output, &attach, &preview));
+    CHECK(!preview.length);
     const char edit[] = "{\"path\":\"preview\",\"old_text\":\"1\",\"new_text\":\"42\"}";
     CHECK(tool_run("edit", edit, strlen(edit), test_directory, "test", "[]", &output, &attach, &preview));
     CHECK(text_is(&preview, "+1 -1\n 1 one\n 2 two\n-3 foo = 1;\n+3 foo = 42;\n 4 four\n"));
@@ -318,6 +364,13 @@ void test_transcript(void)
     CHECK(!transcript_block(&chat, 1, &theme, &block, &scratch, &activity));
     CHECK(transcript_block(&chat, 0, &theme, &block, &scratch, &activity));
     CHECK(block.kind == BLOCK_EDIT);
+    theme.tool_compact = true;
+    CHECK(transcript_block(&chat, 0, &theme, &block, &scratch, &activity));
+    CHECK(contains(&scratch, "+1 -1") && !contains(&scratch, "foo ="));
+    opened = activity.visible;
+    activity.expanded = &opened;
+    activity.expanded_count = 1;
+    CHECK(transcript_block(&chat, 0, &theme, &block, &scratch, &activity));
     Rows diff_rows;
     rows_init(&diff_rows, 56);
     CHECK(transcript_layout(&block, &theme, &diff_rows));

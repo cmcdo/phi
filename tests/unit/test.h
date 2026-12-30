@@ -58,7 +58,7 @@ void test_tools(void);
 
 // media.c
 void test_saved_request(void);
-void test_video_context(void);
+void test_legacy_attachment(void);
 void test_local_replay(void);
 void test_images(void);
 

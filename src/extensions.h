@@ -89,6 +89,10 @@ typedef struct {
     bool (*prompt)(const Chat *chat, const char *text, Buf *context);
     // Worker: observe newly saved assistant response items, before tool dispatch.
     void (*response)(const Chat *chat, size_t first);
+    // Worker: false denies this call only.
+    bool (*before_tool)(const Chat *chat, const char *name, const JsonDoc *arguments);
+    // Worker: write summary text, leave empty to defer, or return false to abort.
+    bool (*compact)(const Chat *chat, const char *focus, Buf *summary);
 } Extension;
 
 typedef struct {
@@ -119,3 +123,5 @@ const Extension *extensions_command_at(size_t index);
 [[nodiscard]] bool extensions_prompt(Chat *chat, const char *text, Buf *context);
 [[nodiscard]] bool extensions_work(Chat *chat, char *payload, Events *events);
 void extensions_response(const Chat *chat, size_t first);
+[[nodiscard]] const char *extensions_before_tool(const Chat *chat, const char *name, const Buf *arguments);
+[[nodiscard]] bool extensions_compact(const Chat *chat, const char *focus, Buf *summary);
