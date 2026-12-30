@@ -16,10 +16,11 @@ Phi is a minimal coding agent harness written in C.
 ## Philosphy
 
 
-Mario was also completely correct re YOLO by default, and we
-completely copy Pi's philosophy, and we get out of the agents way, the robots 
-are intelligent enough now. Similar to Pi we only offer 6 tools by default, and we 
-leave it to the user to implement their desired features.
+In Phi, we completely copy Pi's core philosophy. We stay out of the agents way, YOLO by default,
+minimal core agent tools, we 
+leave it to the user to implement their desired features. One departure from this rule, 
+is that we ship with a Claude-code style agents menu, but otherwise 
+we stick to minimalism and malleability.
 
 Pi had the correct idea of a 
 program that is aware of its own implementation, 
