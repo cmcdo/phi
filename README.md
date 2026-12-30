@@ -13,51 +13,6 @@ Phi is a minimal coding agent harness written in C.
 
 ![Phi opens and GPT-6.3 Astra responds to Hello World!](docs/gifs/hero.gif)
 
-## Philosophy
-
-Pi had the right idea: a program that knows how it’s put together and can,
-on request, modify itself. Pi does this through a very capable plugin system.
-
-Mario was also completely right about YOLO by default. We’ve copied Pi’s
-philosophy of ‘getting out of the way of the agent’. The robots are intelligent
-enough now. Phi comes with nine core tools, plus `board` and `restart` when
-available. We leave it to the user to decide what else to implement.
-
-With the explosion in model capability, we really want the agent to edit
-the source of the program itself. There are a couple of downsides to this.
-Once you’ve mixed your changes into the rest of the program, they can be
-difficult to untangle or disable. And then there’s the business of recompiling.
-
-If we write the program in beautiful C and are very conservative about our
-dependencies, we get very fast compilation, a tiny binary and low RAM usage.
-Recompiling is quick enough that we can write extensions in C, give them a
-small callback interface and link them statically. That’s exactly what we do
-in Phi.
-
-I want Phi to be as lean and as simple as possible at every level. I also
-subscribe to the rather new-age idea of ‘living software’. As the robots get
-smarter, I want them to keep reworking Phi, not to add more features, but to
-get the core right.
-
-## Transcript first
-
-A recurring problem with other coding agents is that I couldn’t
-open the same conversation in two terminals at once.
-
-This matters because I often SSH into my desktop from my phone or laptop.
-If I’d left a terminal open at my desk, I’d sometimes end up accidentally
-forking my Claude session. Insanity!
-
-In Phi, we change the relationship between the transcript and the agent.
-A conversation can have any number of viewers and at most one active runner.
-Opening the same transcript twice is a bit like opening the same document in
-two editor windows. The difference is that the agent can keep writing after
-you close both windows.
-
-Other agents can send messages to the conversation too, and you see them in
-Phi without having to reload. So we get cute interactions like this one with
-`phi send`:
-
 ![Sending a message to an existing chat with phi send](docs/gifs/chat-send.gif)
 
 ## Extensibility
