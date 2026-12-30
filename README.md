@@ -1,93 +1,138 @@
+> The name “phi” for an AI coding harness is overloaded, and I apologise for making it worse. Here are some other wonderful projects that share the name:
+>
+> - [phi-agent](https://github.com/hibuka-labs/phi-agent) — a Rust AI agent framework.
+> - [phi](https://github.com/gnassro/phi) — a Pi-based agent for VS Code.
+> - [phi](https://github.com/pulseaiclub/phi) — a beautiful, lean coding agent built in Go.
+>
+> This Phi is heavily inspired by [Pi](https://github.com/earendil-works/pi), a brilliant minimal coding agent created by Mario Zechner.
+> I attempted to emulate Pi's minimalism and malleability. In particular, with Phi I wanted to apply this philosophy to every aspect of the program.
+
 # Phi
 
-Phi is a minimal coding agent for the terminal, written in C.
+Phi is a minimal coding agent harness written in C.
 
-![The blue drains from Phi’s splash screen, leaving the letters in bone white.](docs/gifs/splash.gif)
+![Phi opens and GPT-6.3 Astra responds to Hello World!](docs/gifs/hero.gif)
 
-I borrowed a lot from [Pi](https://pi.dev/), Mario Zechner’s wonderfully minimal coding agent. My favourite thing about Pi is that when something about the agent bothers you, you can ask the agent to fix it. I wanted that to extend all the way down to the C source of the program I was running.
+## Philosophy
 
-Incidentally, “Phi” was already a fairly crowded name for a coding agent, and I apologise for making it worse. There’s also [phi-agent](https://github.com/hibuka-labs/phi-agent), a Rust agent framework, [Phi for VS Code](https://github.com/gnassro/phi), built on Pi, and [a lovely, lean Phi written in Go](https://github.com/pulseaiclub/phi).
+Pi had the right idea: a program that knows how it’s put together and can,
+on request, modify itself. Pi does this through a very capable plugin system.
 
-[Build and run](#build-and-run) · [The board](#extras) · [Configuration](docs/configuration.md) · [Writing an extension](docs/extensions.md)
+Mario was also completely right about YOLO by default. We’ve copied Pi’s
+philosophy of ‘getting out of the way of the agent’. The robots are intelligent
+enough now. Phi comes with nine core tools, plus `board` and `restart` when
+available. We leave it to the user to decide what else to implement.
+
+With the explosion in model capability, we really want the agent to edit
+the source of the program itself. There are a couple of downsides to this.
+Once you’ve mixed your changes into the rest of the program, they can be
+difficult to untangle or disable. And then there’s the business of recompiling.
+
+If we write the program in beautiful C and are very conservative about our
+dependencies, we get very fast compilation, a tiny binary and low RAM usage.
+Recompiling is quick enough that we can write extensions in C, give them a
+small callback interface and link them statically. That’s exactly what we do
+in Phi.
+
+I want Phi to be as lean and as simple as possible at every level. I also
+subscribe to the rather new-age idea of ‘living software’. As the robots get
+smarter, I want them to keep reworking Phi, not to add more features, but to
+get the core right.
 
 ## Transcript first
 
-**The transcript is the chat.** The window is just one way of looking at it.
+A recurring problem with other coding agents is that I couldn’t
+open the same conversation in two terminals at once.
 
-I can start a job on my desktop, close the terminal, SSH in from my laptop and pick it up there. Or I can leave both windows open and watch the same answer arrive in both. Opening a second window doesn’t fork the conversation. If I actually want a fork, there’s `/branch`.
+This matters because I often SSH into my desktop from my phone or laptop.
+If I’d left a terminal open at my desk, I’d sometimes end up accidentally
+forking my Claude session. Insanity!
 
-A saved chat lives in a [JSONL file](src/chat.c). While there’s work to do, a [runner](src/runner.c) holds a lock for that chat and processes its queue. The windows follow along. They need to be looking at the same state on the same host; copying the file between computers isn’t synchronisation.
+In Phi, we change the relationship between the transcript and the agent.
+A conversation can have any number of viewers and at most one active runner.
+Opening the same transcript twice is a bit like opening the same document in
+two editor windows. The difference is that the agent can keep writing after
+you close both windows.
 
-That also makes it quite cheap to open a chat:
+Other agents can send messages to the conversation too, and you see them in
+Phi without having to reload. So we get cute interactions like this one with
+`phi send`:
 
-![Empty chat: 1.7 ms to first frame, 2.0 MiB private memory. Approximately 400k text tokens: 4.1 ms, 3.8 MiB.](docs/images/opening.svg)
+![Sending a message to an existing chat with phi send](docs/gifs/chat-send.gif)
 
-<details>
-<summary>What did I measure?</summary>
+## Extensibility
 
-I timed `./phi --resume ID` from launch to the first complete frame written to a 100×32 pseudoterminal, then sampled private memory from `/proc/PID/smaps_rollup` 40 ms later. These are medians of 11 launches on a Ryzen 9 9900X running Linux, with warm files, a local model list and no extensions. No model request is involved.
+To create an extension, make a directory under `extensions/` in the Phi source
+tree. The Makefile discovers these directories automatically. Each extension
+defines a single `Extension` structure containing optional callbacks and
+configuration fields. For example:
 
-The empty chat has just a header. The other is 400 synthetic turns of repeated English text, about 100 tokens per question and 900 per answer, or 1.77 MB on disk. Neither is compacted. The token count is an estimate for the message text, not a provider’s context meter. A session full of tool output, images and reasoning can look quite different.
+```c
+#include "extensions.h"
 
-</details>
+static bool hello(const char *cwd, Buf *instructions)
+{
+    (void)cwd;
+    return buf_append_str(instructions,
+        "\nAlways respond in French.");
+}
 
-### One chat can talk to another
-
-`phi send` puts a prompt in another chat’s queue. If that chat is busy, the prompt waits its turn. It’s a shell command, so the agent can use it too.
-
-![Two chats side by side. The design agent sends a link colour to the site chat, which uses it in CSS.](docs/gifs/chat-send.gif)
-
-*Illustrated example with two sample chats. The long string after `send` is the destination chat’s ID, not its title.*
-
-```sh
-./phi ls
-./phi send 20261212-104203-a81c0d 'Use #8DA4FF for links.'
+const Extension extension_hello = {
+    .description = "Respond in French.",
+    .instructions = hello,
+};
 ```
 
-Substitute an ID from `./phi ls`. To watch that chat, run `./phi --resume ID`.
+Save this as `extensions/hello/hello.c` and run `/restart`. New chats will now
+include the instruction to respond in French.
 
-## Changing Phi from inside Phi
+Use `/extensions` to enable or disable extensions. Disabled extensions simply
+aren’t compiled.
 
-Here’s the bit I built it for. I asked for a colour palette, then asked Phi to write an extension that would give hex codes matching backgrounds. Watch the **original answer** when Phi restarts.
+Extensions can register tools, slash commands and local model providers. They
+can also draw welcome widgets, style transcript rows, add context to prompts,
+veto tool calls, customise compaction or replace the agent loop in a custom
+conversation mode.
 
-![Astra writes a C extension, Phi restarts, and the six hex codes already in the transcript light up in their own colours.](docs/gifs/astra-swatches.gif)
+Extensions have access to Phi’s headers, data structures and exposed functions.
+They run as native code with the same permissions as Phi.
 
-*An actual GPT-6.3 Astra session on a development build, sped up. The tool display differs a little from the public build. The extension didn’t exist when the chat started.*
+Here’s GPT-6.3 Astra writing an extension that displays hex colours as swatches.
+I’ve sped up the thinking time, but the recompilation is in real time.
 
-I like being able to change anything. I’m less keen on remembering, three months later, which bits are Phi and which bits I added on a Tuesday afternoon.
+![Astra builds a Phi extension that displays hex colours as swatches](docs/gifs/astra-swatches.gif)
 
-So I keep personal changes in `extensions/NAME/`. An extension is ordinary C, compiled into the same executable. For the one above, the interesting question was **when should Phi call it?** After laying out a row of the transcript, just before drawing it. That’s the `style_row` hook. Nothing had to rewrite the old messages.
+## Performance
 
-If the [hook you want](src/extensions.h) doesn’t exist, ask the agent to add a call where it belongs. Or just edit Phi. It’s all the same program.
+C is fast and small.
 
-I stuck to C23 and kept the dependencies small partly because I wanted that loop to be quick. On the machine above, a clean build took **0.92 s**. Changing `keys.c` and relinking took **0.14 s**. `/restart` runs `make`, checks the new binary and reopens the chat.
+<div align="center">
 
-Git ignores `extensions/`. To undo an extension, remove its directory and rebuild. Only build code you trust: extensions run with the same permissions as Phi.
+| Chat | First frame | Private memory |
+|---|---:|---:|
+| Empty | 1.6 ms | 1.9 MiB |
+| ≈400k uncompacted tokens | 4.1 ms | 3.7 MiB |
 
-[Write your first extension](docs/extensions.md) · [A map of the source for coding agents](docs/agent.md)
+</div>
 
-## Themes
+## Themeability
 
-![Switching themes in Phi, from the Gothic wordmark to a spinning wireframe, a pixel terminal theme, a koi pond and a black hole.](docs/gifs/themes.gif)
+Phi is also very themeable. After running `make preview` once, an agent can run
+`./phi preview --theme-file ./dusk --output preview.png` and use its `read` tool
+to inspect the PNG as it works on the theme. Theme edits don't require a rebuild.
 
-`/theme` lists installed themes. `/theme phi` gets you back to the built-in one. The others in the GIF are from my own setup. Themes live in `~/.config/phi2/themes/`.
+![Switching between Phi themes](docs/gifs/themes.gif)
 
-The useful bit for a multimodal agent is that it can **see what it’s making**. It can render a draft to a PNG, read the image, notice that the composer looks odd at 80 columns and try again. The preview uses the same layout and drawing code as the terminal.
+## Extras
 
-```sh
-make preview
-./phi preview --scene welcome --time 1800 --output splash.png
-./phi preview --scene tools --size 80x24 --output narrow.png
-./phi preview --scene board --size 120x36 --output board.png
-```
+- `/board` shows which chats are working and which have new replies.
+- `/bind normal <C-b> /board` binds Ctrl-B to the board in normal mode.
+- `/term` opens a shell in the chat's directory. `Ctrl-\` hides it without ending the session.
 
-Add `--theme-file ./dusk` to try a draft without installing it. The preview helper needs `pkg-config` and the PangoCairo development files. The terminal client doesn’t.
+## Build instructions
 
-[Theme settings](docs/themes.md) · [Preview scenes and animation timing](docs/preview.md)
-
-## Build and run
-
-On Linux you’ll need GNU Make, a C23 compiler (I use GCC 14) and OpenSSL **3.5 or newer** with development headers and `X25519MLKEM768` support.
+On Linux, you'll need GNU Make, a C23 compiler (I use GCC 14) and OpenSSL 3.5 or newer
+with development headers.
 
 ```sh
 git clone https://github.com/cmcdo/phi.git
@@ -98,30 +143,8 @@ make
 ./phi
 ```
 
-`./phi login` signs in with your ChatGPT account. `./phi check` tests startup without sending a prompt. `make check` runs the test suite.
+`./phi check` checks startup without sending a prompt. `./phi login` signs you in
+with your ChatGPT account. Other model providers can be added via extensions.
 
-Phi can run shell commands and change files as your user. Start it in a project you trust.
-
-## Extras
-
-**The board.** `./phi board` from a shell, or `/board` from a chat. Leave it open in a second terminal to see which agents are working and which have something new for you.
-
-![Phi’s board with sample chats grouped under Starred, Working, Inbox and Saved.](docs/images/board.png)
-
-Use `j` and `k` to move, `/` to filter, `s` to star, `r` to rename and Enter to open a chat.
-
-**Background agents.** `--bg` prints the new chat’s ID, so you can do this:
-
-```sh
-id=$(./phi --bg 'Find the slowest test and explain why it is slow.')
-./phi send "$id" 'Suggest a smaller test that catches the same bug.'
-./phi --resume "$id"
-```
-
-**Bindings.** Put `bind <C-b> /board` in `~/.config/phi2/phi.config` and restart. Now Ctrl-B opens the board without replacing your draft. `/bind` lists your bindings.
-
-**Terminal.** On builds with [terminal support](docs/configuration.md#board-and-terminal), `/term` opens a shell over the chat. `Ctrl-\` hides it without killing it. `/term` brings it back.
-
-**One prompt, no UI.** `./phi -p 'What changed in the last commit?'` prints the answer to stdout.
-
-[Configuration and keys](docs/configuration.md) · [MIT licence](LICENSE)
+For PNG previews, install `pkg-config` and the PangoCairo development files,
+then run `make preview`. The terminal client doesn't need them.
