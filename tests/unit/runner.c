@@ -273,6 +273,23 @@ void test_runner_lifetime(void)
     CHECK(chat_open(&chat, id));
     CHECK(chat.run_count == 7 && chat.runs[6].outcome == RUN_STOPPED && chat.runs[6].after_items == 1);
     CHECK(text_is(&chat.items, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Héllo **world**\\n\"}]}"));
+    // Delay a stop carrying A's generation until the same supervisor starts B.
+    CHECK(runner_send(id, &work, token, sizeof token) && wait_runner(id, true, &state));
+    RunnerState first = state;
+    CHECK(runner_send(id, &work, queued, sizeof queued));
+    CHECK(runner_stop(id, token));
+    long long deadline = monotonic_ms() + 5000;
+    do {
+        CHECK(runner_state(id, &state));
+        if (state.working && state.generation > 0 && !strcmp(state.token, queued)) break;
+        usleep(10000);
+    } while (monotonic_ms() < deadline);
+    CHECK(state.pid == first.pid && state.generation != first.generation && !strcmp(state.token, queued));
+    CHECK(sigqueue(state.pid, SIGINT, (union sigval){.sival_int = first.generation}) == 0);
+    usleep(100000);
+    CHECK(runner_state(id, &state) && state.working && !strcmp(state.token, queued));
+    CHECK(runner_stop(id, queued) && wait_runner(id, false, &state));
+    CHECK(chat_refresh(&chat) && chat.run_count == 9 && chat.runs[8].outcome == RUN_STOPPED);
     chat_close(&chat);
     CHECK(chat_delete(id));
 }

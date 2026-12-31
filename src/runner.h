@@ -5,7 +5,7 @@
 //
 // Beside each chat (see chat.h), the runner keeps:
 //   <id>.lock    held (an open file description lock) by the runner while
-//                it works; holds "PID STARTED_MS TOKEN", STARTED_MS being when the
+//                it works; holds "PID STARTED_MS TOKEN GENERATION", STARTED_MS being when the
 //                current piece of work began, or 0 between pieces.
 //                PID is zero during a queue claim or crash recovery.
 //   <id>.queue   work waiting, one JSON object per line
@@ -72,6 +72,7 @@ typedef struct {
     bool working;
     pid_t pid;
     char token[24];
+    int generation; // runner-local cancellation target; zero for legacy runners
     // When the current piece of work began (wall clock), or 0.
     long long started_ms;
 } RunnerState;

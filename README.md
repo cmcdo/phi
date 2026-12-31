@@ -16,7 +16,7 @@ Phi is a minimal coding agent harness written in C.
 ## Philosophy
 
 
-In Phi, we completely copy Pi's core philosophy. We stay out of the agents way, YOLO by default,
+In Phi, we completely copy Pi's core philosophy. We stay out of the agent's way, YOLO by default,
 minimal core agent tools, we 
 leave it to the user to implement their desired features.
 we stick to minimalism and malleability, as defined in Pi.
@@ -49,15 +49,19 @@ to open the same conversation in more than one terminal simultaneously.  This ma
 because often I ssh into my desktop with my phone or laptop, and if I left 
 terminal open on my desk, I may accidentally fork my Claude session! insanity!
 
-In Phi 
-we change the relation between the transcript and the agent. Here, really
-a transcript has an exactly one agent, and Phi acts more as a text editor of the
-transcript, of course this means agents are automatically backgrounded, and
-allows for other agents to manipulate a transcript, and for that change to appear 
-in Phi without reloading, and  
-we get cute interactions like this with `phi send` 
+In Phi we change the relation between the transcript and the agent. Here, a
+transcript has exactly one agent, and Phi acts more as a text editor of the
+transcript. Of course, this means there is no distinction between foreground
+and background agents. It also allows for other agents to manipulate a
+transcript, and for that change to appear in Phi without reloading, and we get
+cute interactions like this with `phi send`.
 
-![Sending a message to an existing chat with phi send](docs/gifs/chat-send.gif) 
+![Sending a message to an existing chat with phi send](docs/gifs/chat-send.gif)
+
+Phi's transcript-first architecture isn't a gimmick. It's fundamental to how
+the program works, letting agents coordinate through the transcript with
+`phi send`, `phi queue`, and the `board` tool.
+
 ## Extensibility
 
 To create an extension, make a directory under `extensions/` in the Phi source
@@ -95,6 +99,9 @@ conversation mode.
 Extensions have access to Phi’s headers, data structures and exposed functions.
 They run as native code with the same permissions as Phi.
 
+If an extension requires an integration point that doesn't exist, just ask the
+agent to add one. This often takes only a handful of lines of C.
+
 Here’s GPT-6.3 Astra writing an extension that displays hex colours as swatches.
 I’ve sped up the thinking time, but the recompilation is in real time.
 
@@ -118,6 +125,8 @@ C is fast and small.
 Phi is also very themeable. After running `make preview` once, an agent can run
 `./phi preview --theme-file ./dusk --output preview.png` and use its `read` tool
 to inspect the PNG as it works on the theme. Theme edits don't require a rebuild.
+An agent can inspect its theme across different scenes, terminal sizes, and
+animation frames as it develops it.
 
 ![Switching between Phi themes](docs/gifs/themes.gif)
 

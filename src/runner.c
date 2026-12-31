@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +48,7 @@ static bool set_lock(int fd, short type, bool wait)
     return true;
 }
 
-static bool write_state(int fd, pid_t pid, long long started_ms, const char *token);
+static bool write_state(int fd, pid_t pid, long long started_ms, const char *token, int generation);
 
 // The sender may hold the queue lock waiting for startup. Read the atomic
 // snapshot without taking that lock; only the runner can remove its head.
@@ -91,15 +92,15 @@ static bool recover_run(const char *id, int fd)
     char token[24];
     long long started_ms;
     if (sscanf(text, "%*d %lld %23s", &started_ms, token) != 2 || started_ms <= 0) {
-        return write_state(fd, getpid(), 0, "");
+        return write_state(fd, getpid(), 0, "", 0);
     }
     // Never advertise a previous process's pid while recovering its chat.
     bool pending;
-    if (!write_state(fd, 0, started_ms, token) || !claim_pending(id, token, &pending)) {
+    if (!write_state(fd, 0, started_ms, token, 0) || !claim_pending(id, token, &pending)) {
         return false;
     }
     if (pending) {
-        return write_state(fd, getpid(), 0, "");
+        return write_state(fd, getpid(), 0, "", 0);
     }
     Chat chat;
     if (!chat_open(&chat, id)) {
@@ -112,7 +113,7 @@ static bool recover_run(const char *id, int fd)
         const char message[] = "the previous runner stopped unexpectedly";
         ok = chat_record_run(id, token, started_ms, wall_time_ms(), RUN_CRASHED, message, sizeof message - 1);
     }
-    return ok && write_state(fd, getpid(), 0, "");
+    return ok && write_state(fd, getpid(), 0, "", 0);
 }
 
 // Takes the chat's runner lock. Returns its descriptor, or -1 if another
@@ -147,10 +148,12 @@ static int take_runner_lock(const char *id, bool *failed)
     return fd;
 }
 
-static bool write_state(int fd, pid_t pid, long long started_ms, const char *token)
+static bool write_state(int fd, pid_t pid, long long started_ms, const char *token, int generation)
 {
     char text[64];
-    int length = snprintf(text, sizeof text, "%d %lld %s\n", (int)pid, started_ms, token);
+    int length = generation > 0
+        ? snprintf(text, sizeof text, "%d %lld %s %d\n", (int)pid, started_ms, token, generation)
+        : snprintf(text, sizeof text, "%d %lld %s\n", (int)pid, started_ms, token);
     if (length < 0 || (size_t)length >= sizeof text ||
         pwrite(fd, text, (size_t)length, 0) != length || ftruncate(fd, length) != 0) {
         report("writing the runner's state failed: %s", strerror(errno));
@@ -197,7 +200,7 @@ bool runner_state(const char *id, RunnerState *out)
         text[got] = '\0';
         int pid = 0;
         long long started_ms = 0;
-        if (sscanf(text, "%d %lld %23s", &pid, &started_ms, out->token) >= 2 && pid > 0) {
+        if (sscanf(text, "%d %lld %23s %d", &pid, &started_ms, out->token, &out->generation) >= 2 && pid > 0) {
             out->pid = (pid_t)pid;
             out->started_ms = started_ms;
         }
@@ -218,7 +221,12 @@ bool runner_stop(const char *id, const char *token)
         report("another turn is running; not stopping it. Queued work remains queued");
         return false;
     }
-    if (kill(state.pid, SIGINT) != 0 && errno != ESRCH) {
+    // Send the generation with the request; the same supervisor may now be
+    // serving a different worker. Older supervisors have no generation.
+    int sent = state.generation > 0
+        ? sigqueue(state.pid, SIGINT, (union sigval){.sival_int = state.generation})
+        : kill(state.pid, SIGINT);
+    if (sent != 0 && errno != ESRCH) {
         report("stopping the runner failed: %s", strerror(errno));
         return false;
     }
@@ -586,7 +594,7 @@ static bool claim_work(const char *id, int *runner_fd, QueuedWork *work)
     } else if (ok) {
         size_t end = buf_line_end(&all, 0);
         work->started_ms = wall_time_ms();
-        ok = decode_work(all.data, end, work) && write_state(*runner_fd, 0, work->started_ms, work->token);
+        ok = decode_work(all.data, end, work) && write_state(*runner_fd, 0, work->started_ms, work->token, 0);
         // Steering is removed only when the worker saves its user message.
         if (ok && work->kind != WORK_STEER) {
             ok = write_file_atomic(path, all.data + end + 1, all.length - end - 1, 0600);
@@ -828,9 +836,13 @@ static int do_work(const char *id, const QueuedWork *work, int stage_fd)
 static volatile sig_atomic_t worker_pid = 0;
 static volatile sig_atomic_t stop_requests = 0;
 static volatile sig_atomic_t terminating = 0;
+static volatile sig_atomic_t active_generation = 0;
 
-static void handle_stop(int signal_number)
+static void handle_stop(int signal_number, siginfo_t *info, void *context)
 {
+    (void)context;
+    if (signal_number == SIGINT && info && info->si_code == SI_QUEUE &&
+        info->si_value.sival_int != active_generation) return;
     if (signal_number == SIGTERM) {
         terminating = 1;
     }
@@ -1015,7 +1027,8 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work, int st
     RunOutcome outcome = RUN_FAILED;
     int error_pipe[2];
     pid_t worker = -1;
-    if (terminating || !write_state(lock_fd, getpid(), started_ms, work->token)) {
+    active_generation = active_generation == INT_MAX ? 1 : active_generation + 1;
+    if (terminating || !write_state(lock_fd, getpid(), started_ms, work->token, active_generation)) {
         outcome = RUN_STOPPED;
     } else if (pipe2(error_pipe, O_CLOEXEC) != 0) {
         bool noted = buf_appendf(&errors, "creating a pipe failed: %s", strerror(errno));
@@ -1056,7 +1069,7 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work, int st
     }
     if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0) {
         report("restoring stop signals failed: %s", strerror(errno));
-        handle_stop(SIGTERM);
+        handle_stop(SIGTERM, nullptr, nullptr);
     }
     if (worker > 0) {
         close(error_pipe[1]);
@@ -1116,7 +1129,7 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work, int st
             }
         }
         if (prompt_state(path, work->token) == RETRACTED) {
-            if (!write_state(lock_fd, getpid(), 0, "")) {
+            if (!write_state(lock_fd, getpid(), 0, "", 0)) {
                 terminating = 1;
             }
             unlink(path);
@@ -1143,7 +1156,7 @@ static void run_work(const char *id, int lock_fd, const QueuedWork *work, int st
     }
     bool recorded = chat_record_run(id, work->token, started_ms, wall_time_ms(), outcome, text, errors.length);
     buf_free(&errors);
-    if (!recorded || !write_state(lock_fd, getpid(), 0, "")) {
+    if (!recorded || !write_state(lock_fd, getpid(), 0, "", 0)) {
         terminating = 1;
     }
 }
@@ -1152,7 +1165,8 @@ int runner_main(const char *id)
 {
     struct sigaction stop;
     memset(&stop, 0, sizeof stop);
-    stop.sa_handler = handle_stop;
+    stop.sa_sigaction = handle_stop;
+    stop.sa_flags = SA_SIGINFO;
     sigemptyset(&stop.sa_mask);
     if (sigaction(SIGINT, &stop, nullptr) != 0 || sigaction(SIGTERM, &stop, nullptr) != 0) {
         report("installing the stop handler failed: %s", strerror(errno));
