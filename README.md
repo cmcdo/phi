@@ -13,7 +13,7 @@ Phi is a minimal coding agent harness written in C.
 
 ![Phi opens and GPT-6.3 Astra responds to Hello World!](docs/gifs/hero.gif)
 
-## Philosphy
+## Philosophy
 
 
 In Phi, we completely copy Pi's core philosophy. We stay out of the agents way, YOLO by default,
